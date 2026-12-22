@@ -9,9 +9,12 @@ const ICONS: &[(&str, &[u8])] = &[
     ("icons/settings.svg", include_bytes!("../assets/icons/settings.svg")),
     ("icons/check.svg", include_bytes!("../assets/icons/check.svg")),
     ("icons/chevron-right.svg", include_bytes!("../assets/icons/chevron-right.svg")),
+    ("icons/copy.svg", include_bytes!("../assets/icons/copy.svg")),
 ];
 
 pub const SETTINGS_ICON: &str = "icons/settings.svg";
+pub const COPY_ICON: &str = "icons/copy.svg";
+pub const CHECK_ICON: &str = "icons/check.svg";
 
 pub struct Assets;
 

@@ -53,6 +53,9 @@ A native Microsoft Copilot (consumer, copilot.com) desktop client written in Rus
   again presses Copilot's own Try Again on the last reply (it uses a message), and the
   new answer replaces the old. Edit puts one of your messages back in the box to
   change and send again (Copilot's page can't edit a sent message in place).
+* **Code blocks**: syntax-highlighted, with the language, a copy button and **Lines**
+  (line numbers on or off for every block; the choice is remembered) above each one.
+  Long lines scroll sideways rather than wrap.
 * **Suggested follow-ups**: the follow-ups Copilot suggests after a reply show as
   buttons under it; click one to send it.
 * **Long documents in parts**: when pasted documents don't fit in one message, they go

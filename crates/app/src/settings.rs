@@ -69,6 +69,15 @@ pub fn save_mode(mode: webview::Mode) {
     set("mode", json!(mode.key()));
 }
 
+/// Show line numbers beside code blocks in replies.
+pub fn line_numbers() -> bool {
+    get("line_numbers").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+pub fn save_line_numbers(on: bool) {
+    set("line_numbers", json!(on));
+}
+
 /// Parse a port typed by the user.
 pub fn parse_port(text: &str) -> Result<u16, String> {
     match text.trim().parse::<u32>() {

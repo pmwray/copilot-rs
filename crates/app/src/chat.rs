@@ -27,6 +27,7 @@ mod settings_page;
 mod usage_page;
 mod mode_stop;
 mod extras;
+mod code;
 
 /// The API side of the window: its server, plus the tab manager's channels.
 pub struct Api {
@@ -144,6 +145,10 @@ pub struct ChatView {
     suggestions: Vec<SharedString>,
     /// Text last copied with a message's Copy button (it reads "Copied").
     copied: Option<SharedString>,
+    /// The code block last copied (message id, block), so it reads "Copied".
+    copied_code: Option<(u64, usize)>,
+    /// Line numbers beside code blocks.
+    line_numbers: bool,
     /// Documents too long for one message: the parts still to send, how many
     /// there are in all, files that go with the last, and the user message.
     parts: std::collections::VecDeque<String>,
@@ -273,6 +278,8 @@ impl ChatView {
             stopping: false,
             suggestions: Vec::new(),
             copied: None,
+            copied_code: None,
+            line_numbers: crate::settings::line_numbers(),
             parts: Default::default(),
             parts_total: 0,
             parts_files: Vec::new(),
@@ -1309,22 +1316,35 @@ impl ChatView {
 
     fn render_message_body(&self, message: &Message, cx: &mut Context<Self>) -> impl IntoElement {
         // A reply is Markdown with pictures where the page had them.
+        // Code blocks are drawn on their own, with Copy and line numbers.
         let segments: Vec<gpui::AnyElement> = if message.role == Role::Assistant {
-            webview::split_image_markers(&message.text)
-                .into_iter()
-                .enumerate()
-                .filter_map(|(n, segment)| match segment {
-                    webview::Segment::Text(text) => Some(
-                        TextView::markdown(
-                            ("msg", message.id as usize * 64 + n),
-                            SharedString::from(text.to_string()),
-                        )
-                        .selectable(true)
-                        .into_any_element(),
-                    ),
-                    webview::Segment::Image(key) => self.render_image_by_key(message, key, cx),
-                })
-                .collect()
+            let mut out = Vec::new();
+            let mut n = 0;
+            for segment in webview::split_image_markers(&message.text) {
+                match segment {
+                    webview::Segment::Text(text) => {
+                        for part in code::split_code_blocks(text) {
+                            n += 1;
+                            out.push(match part {
+                                code::Part::Markdown(markdown) => TextView::markdown(
+                                    ("msg", message.id as usize * 64 + n),
+                                    SharedString::from(markdown.to_string()),
+                                )
+                                .selectable(true)
+                                .into_any_element(),
+                                code::Part::Code { lang, code } => {
+                                    self.render_code_block(message.id, n, lang, code, cx)
+                                }
+                            });
+                        }
+                    }
+                    webview::Segment::Image(key) => {
+                        n += 1;
+                        out.extend(self.render_image_by_key(message, key, cx));
+                    }
+                }
+            }
+            out
         } else {
             Vec::new()
         };
