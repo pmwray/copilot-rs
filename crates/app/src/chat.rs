@@ -18,7 +18,7 @@ use gpui_component::{
     v_flex,
 };
 use protocol::{ChatEvent, TurnAssembler};
-use webview::{Attachment, COPILOT_URL, HistoryItem, Mode, PageEvent, SendOptions, Tab};
+use webview::{Attachment, HistoryItem, Mode, PageEvent, SendOptions, Tab};
 
 use crate::api_server::ApiServer;
 use crate::api_tabs::{Control, MainOp, TabSummary};
@@ -28,6 +28,7 @@ mod usage_page;
 mod mode_stop;
 mod extras;
 mod code;
+mod tools_ui;
 
 /// The API side of the window: its server, plus the tab manager's channels.
 pub struct Api {
@@ -60,6 +61,9 @@ struct Message {
     sent_chars: Option<usize>,
     /// Pictures in an assistant reply.
     images: Vec<extras::ReplyImage>,
+    /// A reply that called tools, without its tool_call blocks (the calls
+    /// show as cards instead).
+    tool_text: Option<SharedString>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -98,6 +102,9 @@ pub struct ChatView {
     messages: Vec<Message>,
     next_id: u64,
     assembler: TurnAssembler,
+    /// The chat hub gave text for the current turn (so a reply read from the
+    /// M365 page is ignored).
+    hub_text: bool,
     connection: Connection,
     challenge: bool,
     page_visible: bool,
@@ -163,6 +170,23 @@ pub struct ChatView {
     port_input: Entity<InputState>,
     /// Outcome of the last settings change: (worked, message).
     settings_note: Option<(bool, SharedString)>,
+
+    /// Copilot may use tools (the Tools button).
+    tools_on: bool,
+    toolbox: Option<std::sync::Arc<crate::tools::Toolbox>>,
+    toolbox_loading: bool,
+    /// The tool instructions have gone out in this conversation.
+    tools_announced: bool,
+    tool_runs: Vec<tools_ui::ToolRun>,
+    next_run: u64,
+    /// Rounds of tools since your last message, and whether Copilot has been
+    /// asked again after refusing.
+    tool_rounds: u32,
+    tool_nudged: bool,
+    /// Stop was pressed: results aren't sent on by themselves.
+    tools_halted: bool,
+    /// Tools you chose "Always allow" for since they were loaded.
+    extra_allowed: Vec<String>,
 
     _subscriptions: Vec<Subscription>,
     _rename_subscription: Option<Subscription>,
@@ -243,12 +267,13 @@ impl ChatView {
             }
         });
 
-        Self {
+        let mut this = Self {
             page,
             composer,
             messages: Vec::new(),
             next_id: 1,
             assembler: TurnAssembler::new(),
+            hub_text: false,
             connection: Connection::Starting,
             challenge: false,
             page_visible: false,
@@ -289,6 +314,16 @@ impl ChatView {
             _usage_refresh: None,
             port_input,
             settings_note: None,
+            tools_on: crate::settings::tools_enabled(),
+            toolbox: None,
+            toolbox_loading: false,
+            tools_announced: false,
+            tool_runs: Vec::new(),
+            next_run: 1,
+            tool_rounds: 0,
+            tool_nudged: false,
+            tools_halted: false,
+            extra_allowed: Vec::new(),
             _subscriptions: subscriptions,
             _rename_subscription: None,
             _event_pump: event_pump,
@@ -296,7 +331,11 @@ impl ChatView {
             _keep_alive: keep_alive,
             _history_refresh: None,
             _retry_timeout: None,
+        };
+        if this.tools_on {
+            this.load_toolbox(cx);
         }
+        this
     }
 
     fn push(&mut self, role: Role, text: impl Into<SharedString>) -> usize {
@@ -309,6 +348,7 @@ impl ChatView {
             files: Vec::new(),
             sent_chars: None,
             images: Vec::new(),
+            tool_text: None,
         });
         self.scroll.scroll_to_bottom();
         self.messages.len() - 1
@@ -351,6 +391,8 @@ impl ChatView {
         });
         cx.notify();
 
+        // With tools on, the first message also carries their instructions.
+        let text = self.outgoing_text(text);
         if attachments.is_empty() {
             self.send(id, text, Vec::new());
             return;
@@ -424,7 +466,7 @@ impl ChatView {
         match &self.active_conversation {
             Some(id) => self
                 .page
-                .navigate(&format!("{COPILOT_URL}chat/conversation/{id}")),
+                .navigate(&webview::site().conversation_url(&id)),
             None => self.page.reload(),
         }
         let timer = cx.background_executor().timer(RETRY_TIMEOUT);
@@ -503,6 +545,7 @@ impl ChatView {
         self.stopping = false;
         self.suggestions.clear();
         self.cancel_parts();
+        self.reset_tools();
     }
 
     fn new_chat(&mut self, cx: &mut Context<Self>) {
@@ -848,9 +891,31 @@ impl ChatView {
                     log::info!("frame: {data:.2000}");
                 }
                 for chat_event in self.assembler.feed(&data) {
+                    match &chat_event {
+                        ChatEvent::BotText { .. } => self.hub_text = true,
+                        // M365: a hub that ended the turn without text we
+                        // understood leaves the answer to the page reading.
+                        ChatEvent::TurnCompleted { .. } if webview::site() == webview::Site::M365 && !self.hub_text => {
+                            log::info!("M365: hub turn ended without readable text; using the page's reply");
+                            continue;
+                        }
+                        _ => {}
+                    }
                     self.on_chat_event(chat_event, cx);
                 }
             }
+            PageEvent::DomReply { text, done, error } => {
+                if !self.hub_text && self.streaming {
+                    if !text.is_empty() {
+                        let message_id = "page-reply".to_string();
+                        self.on_chat_event(ChatEvent::BotText { message_id, text }, cx);
+                    }
+                    if done {
+                        self.on_chat_event(ChatEvent::TurnCompleted { error }, cx);
+                    }
+                }
+            }
+            PageEvent::Capture { .. } => {}
             PageEvent::SendResult { too_long: Some(true), limit, .. } if self.streaming => {
                 self.start_parts(limit.unwrap_or(128_000), cx);
             }
@@ -870,6 +935,7 @@ impl ChatView {
                     self.cancel_parts();
                 }
                 if ok {
+                    self.hub_text = false;
                     self.progress = Some("Waiting for Copilot…".into());
                 } else if self.streaming {
                     self.fail_or_retry(format!("Couldn't send: {}", error.unwrap_or_default()), cx);
@@ -970,6 +1036,7 @@ impl ChatView {
                     }
                     self.push(Role::Notice, format!("Copilot reported: {error}"));
                 }
+                let reply = self.pending_reply;
                 self.streaming = false;
                 self.pending_reply = None;
                 self.progress = None;
@@ -983,6 +1050,8 @@ impl ChatView {
                 self.page.watch_reply_images();
                 self.schedule_history_refresh(cx);
                 self.schedule_usage_refresh(cx);
+                // Tool calls in the reply: run them (after you allow it).
+                self.after_reply(reply, cx);
             }
             ChatEvent::Turns { .. } => {}
         }
@@ -1309,6 +1378,7 @@ impl ChatView {
             .gap_1()
             .when(user, |this| this.items_end())
             .child(body)
+            .children(self.render_tool_runs(message.id, cx))
             .when(!message.images.is_empty(), |this| this.child(self.render_images(message, cx)))
             .when(finished, |this| this.child(self.render_message_actions(index, message, cx)))
             .into_any_element()
@@ -1320,7 +1390,8 @@ impl ChatView {
         let segments: Vec<gpui::AnyElement> = if message.role == Role::Assistant {
             let mut out = Vec::new();
             let mut n = 0;
-            for segment in webview::split_image_markers(&message.text) {
+            let text = message.tool_text.as_ref().unwrap_or(&message.text);
+            for segment in webview::split_image_markers(text) {
                 match segment {
                     webview::Segment::Text(text) => {
                         for part in code::split_code_blocks(text) {
@@ -1376,7 +1447,7 @@ impl ChatView {
                                 .text_color(theme.secondary_foreground)
                                 .border_r_2()
                                 .border_color(theme.primary)
-                                .child(message.text.clone()),
+                                .child(Self::shown_user_text(&message.text)),
                         )
                     }),
             ),
@@ -1500,6 +1571,7 @@ impl Render for ChatView {
                             .on_click(cx.listener(|this, _, _, cx| this.pick_attachments(cx))),
                     )
                     .child(self.render_mode_picker(cx))
+                    .child(self.render_tools_toggle(cx))
                     .child(div().flex_1().min_w_0().child(Textarea::new(&self.composer)))
                     .child(self.render_send_or_stop(cx)),
             );

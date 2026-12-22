@@ -9,6 +9,7 @@
 pub mod client;
 mod openai;
 mod server;
+pub mod tools;
 
 pub use client::Client;
 pub use openai::{ChatMessage, MessageContent, compose_prompt};
@@ -50,6 +51,10 @@ pub struct ApiJob {
     /// Office files, PDFs and text are pasted in as Markdown when they can't be
     /// uploaded, and split across several messages when too long for one.
     pub files: Vec<ImageInput>,
+    /// Tools the caller can run. Their instructions are already in `system`;
+    /// the app sends Copilot a follow-up when it refuses to call them.
+    pub tools: Vec<tools::ToolSpec>,
+    pub tool_choice: tools::ToolChoice,
     /// Where the app reports progress for this job.
     pub events: flume::Sender<JobEvent>,
 }
@@ -90,6 +95,9 @@ pub enum JobEvent {
     Conversation(String),
     /// New answer text to append.
     Delta(String),
+    /// Forget the answer so far: Copilot is being asked again (it refused to
+    /// call a tool). Only sent for jobs with tools, whose answers are held back.
+    Reset,
     /// The answer is complete.
     Done,
     /// The turn failed.

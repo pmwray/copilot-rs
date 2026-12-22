@@ -239,6 +239,18 @@ async fn chat_completions(
         Ok(parsed) => parsed,
         Err(message) => return error(StatusCode::BAD_REQUEST, "invalid_request_error", message),
     };
+    let (tools, tool_choice) = request.tool_specs();
+    // The tool instructions ride with the system text, so a follow-up request
+    // offering the same tools still continues the same Copilot conversation.
+    let system = if tools.is_empty() {
+        parsed.system
+    } else {
+        let instructions = crate::tools::instructions(&tools, &tool_choice);
+        Some(match parsed.system {
+            Some(system) => format!("{instructions}\n---\n\n{system}"),
+            None => instructions,
+        })
+    };
 
     let id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
     let model = request.model.unwrap_or_else(|| MODEL_ID.to_string());
@@ -272,11 +284,13 @@ async fn chat_completions(
         session,
         client,
         conversation_id: conversation_id.clone(),
-        system: parsed.system,
+        system,
         history: parsed.history,
         latest: parsed.latest,
         images: parsed.images,
         files: parsed.files,
+        tools: tools.clone(),
+        tool_choice,
         events: events_tx,
     };
     if state.calls.send(ApiCall::Chat(job)).is_err() {
@@ -287,13 +301,92 @@ async fn chat_completions(
         );
     }
 
-    if request.stream {
-        Sse::new(chunk_stream(id, model, events_rx))
+    match (request.stream, tools.is_empty()) {
+        (true, true) => Sse::new(chunk_stream(id, model, events_rx))
             .keep_alive(KeepAlive::default())
-            .into_response()
-    } else {
-        collect_completion(id, model, conversation_id, events_rx).await
+            .into_response(),
+        (true, false) => Sse::new(tool_chunk_stream(id, model, events_rx, tools))
+            .keep_alive(KeepAlive::default())
+            .into_response(),
+        (false, _) => collect_completion(id, model, conversation_id, events_rx, tools).await,
     }
+}
+
+/// Tool calls in OpenAI's shape, with fresh ids.
+fn tool_calls_json(calls: &[crate::tools::ToolCall]) -> Vec<Value> {
+    calls
+        .iter()
+        .map(|call| {
+            json!({
+                "id": format!("call_{}", &uuid::Uuid::new_v4().simple().to_string()[..24]),
+                "type": "function",
+                "function": { "name": call.name, "arguments": call.arguments.to_string() },
+            })
+        })
+        .collect()
+}
+
+/// A streamed answer when tools are on offer: held back until it is complete
+/// (a tool call can't be told from prose until then), then sent as content
+/// and `tool_calls` chunks.
+fn tool_chunk_stream(
+    id: String,
+    model: String,
+    events: flume::Receiver<JobEvent>,
+    tools: Vec<crate::tools::ToolSpec>,
+) -> impl Stream<Item = Result<Event, Infallible>> {
+    let created = unix_now();
+    let first = chunk(&id, &model, created, None, json!({ "role": "assistant", "content": "" }), None);
+    let mut conversation: Option<String> = None;
+    let mut answer = String::new();
+    let body = events.into_stream().map(move |event| match event {
+        JobEvent::Conversation(cid) => {
+            conversation = Some(cid);
+            Vec::new()
+        }
+        JobEvent::Delta(text) => {
+            answer.push_str(&text);
+            Vec::new()
+        }
+        JobEvent::Reset => {
+            answer.clear();
+            Vec::new()
+        }
+        JobEvent::Done => {
+            let parsed = crate::tools::parse(&answer, &tools);
+            let conversation = conversation.as_deref();
+            let mut out = Vec::new();
+            if !parsed.text.is_empty() {
+                out.push(chunk(&id, &model, created, conversation, json!({ "content": parsed.text }), None));
+            }
+            let finish = if parsed.calls.is_empty() {
+                "stop"
+            } else {
+                let calls: Vec<Value> = tool_calls_json(&parsed.calls)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, mut call)| {
+                        call["index"] = json!(index);
+                        call
+                    })
+                    .collect();
+                out.push(chunk(&id, &model, created, conversation, json!({ "tool_calls": calls }), None));
+                "tool_calls"
+            };
+            out.push(chunk(&id, &model, created, conversation, json!({}), Some(finish)));
+            out.push(Event::default().data("[DONE]"));
+            out
+        }
+        JobEvent::Error(message) => vec![
+            Event::default().data(
+                json!({ "error": { "message": message, "type": "server_error" } }).to_string(),
+            ),
+            Event::default().data("[DONE]"),
+        ],
+    });
+    futures_util::stream::once(async move { vec![first] })
+        .chain(body)
+        .flat_map(|events| futures_util::stream::iter(events.into_iter().map(Ok)))
 }
 
 fn chunk(
@@ -338,6 +431,8 @@ fn chunk_stream(
             json!({ "content": text }),
             None,
         )],
+        // Only jobs with tools are reset, and they don't stream this way.
+        JobEvent::Reset => Vec::new(),
         JobEvent::Done => vec![
             chunk(&id, &model, created, conversation.as_deref(), json!({}), Some("stop")),
             Event::default().data("[DONE]"),
@@ -359,6 +454,7 @@ async fn collect_completion(
     model: String,
     mut conversation: Option<String>,
     events: flume::Receiver<JobEvent>,
+    tools: Vec<crate::tools::ToolSpec>,
 ) -> Response {
     let mut content = String::new();
     let wait = async {
@@ -366,6 +462,7 @@ async fn collect_completion(
             match event {
                 JobEvent::Conversation(cid) => conversation = Some(cid),
                 JobEvent::Delta(text) => content.push_str(&text),
+                JobEvent::Reset => content.clear(),
                 JobEvent::Done => return Ok(()),
                 JobEvent::Error(message) => return Err(message),
             }
@@ -379,22 +476,47 @@ async fn collect_completion(
             "Copilot did not answer in time",
         ),
         Ok(Err(message)) => error(StatusCode::BAD_GATEWAY, "server_error", message),
-        Ok(Ok(())) => Json(json!({
-            "id": id,
-            "object": "chat.completion",
-            "created": unix_now(),
-            "model": model,
-            "choices": [{
-                "index": 0,
-                "message": { "role": "assistant", "content": content },
-                "finish_reason": "stop",
-            }],
-            // Copilot doesn't report token counts.
-            "usage": { "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0 },
-            "conversation_id": conversation,
-        }))
-        .into_response(),
+        Ok(Ok(())) => {
+            let parsed = (!tools.is_empty()).then(|| crate::tools::parse(&content, &tools));
+            let (message, finish) = match parsed {
+                Some(parsed) if !parsed.calls.is_empty() => (
+                    json!({
+                        "role": "assistant",
+                        "content": if parsed.text.is_empty() { Value::Null } else { json!(parsed.text) },
+                        "tool_calls": tool_calls_json(&parsed.calls),
+                    }),
+                    "tool_calls",
+                ),
+                Some(parsed) => (json!({ "role": "assistant", "content": parsed.text }), "stop"),
+                None => (json!({ "role": "assistant", "content": content }), "stop"),
+            };
+            completion_json(id, model, message, finish, conversation)
+        }
     }
+}
+
+fn completion_json(
+    id: String,
+    model: String,
+    message: Value,
+    finish: &str,
+    conversation: Option<String>,
+) -> Response {
+    Json(json!({
+        "id": id,
+        "object": "chat.completion",
+        "created": unix_now(),
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": message,
+            "finish_reason": finish,
+        }],
+        // Copilot doesn't report token counts.
+        "usage": { "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0 },
+        "conversation_id": conversation,
+    }))
+    .into_response()
 }
 
 // ---- Conversations -------------------------------------------------------------
@@ -565,6 +687,18 @@ mod tests {
             }];
             while let Ok(call) = jobs.recv() {
                 match call {
+                    ApiCall::Chat(job) if !job.tools.is_empty() => {
+                        // Copilot asks for a tool unless the last message carries results.
+                        let _ = job.events.send(JobEvent::Delta("ignored".into()));
+                        let _ = job.events.send(JobEvent::Reset);
+                        let reply = if job.latest.starts_with("Tool results") {
+                            "The file says hello.".to_string()
+                        } else {
+                            "Let me check.\n\n```tool_call\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}\n```".to_string()
+                        };
+                        let _ = job.events.send(JobEvent::Delta(reply));
+                        let _ = job.events.send(JobEvent::Done);
+                    }
                     ApiCall::Chat(job) => {
                         let _ = job.events.send(JobEvent::Conversation(
                             job.conversation_id.clone().unwrap_or_else(|| "c-new".into()),
@@ -669,6 +803,39 @@ mod tests {
         assert!(body.contains(r#""delta":{"content":"Hello, ""#), "{body}");
         assert!(body.contains(r#""finish_reason":"stop""#));
         assert!(body.contains("data: [DONE]"));
+    }
+
+    const TOOLS: &str = r#""tools":[{"type":"function","function":{"name":"read_file","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}]"#;
+
+    #[tokio::test]
+    async fn tool_calls_come_back_in_openai_shape() {
+        let addr = start(None);
+        let body = format!(r#"{{"messages":[{{"role":"user","content":"read a.txt"}}],{TOOLS}}}"#);
+        let (status, response) = post(addr, &body, None).await;
+        assert_eq!(status, 200, "{response}");
+        assert!(response.contains(r#""finish_reason":"tool_calls""#), "{response}");
+        assert!(response.contains(r#""name":"read_file""#), "{response}");
+        assert!(response.contains(r#""arguments":"{\"path\":\"a.txt\"}""#), "{response}");
+        assert!(response.contains(r#""content":"Let me check.""#), "{response}");
+        assert!(!response.contains("ignored"), "reset text must be dropped: {response}");
+
+        // Streamed, the calls arrive as one tool_calls delta.
+        let body = format!(r#"{{"messages":[{{"role":"user","content":"read a.txt"}}],"stream":true,{TOOLS}}}"#);
+        let (_, response) = post(addr, &body, None).await;
+        assert!(response.contains(r#""tool_calls":[{"#), "{response}");
+        assert!(response.contains(r#""index":0"#), "{response}");
+        assert!(response.contains(r#""finish_reason":"tool_calls""#), "{response}");
+
+        // With the results sent back, Copilot answers.
+        let body = format!(
+            r#"{{"messages":[{{"role":"user","content":"read a.txt"}},
+                {{"role":"assistant","content":null,"tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"read_file","arguments":"{{\"path\":\"a.txt\"}}"}}}}]}},
+                {{"role":"tool","tool_call_id":"call_1","content":"hello"}}],{TOOLS}}}"#
+        );
+        let (status, response) = post(addr, &body, None).await;
+        assert_eq!(status, 200, "{response}");
+        assert!(response.contains(r#""content":"The file says hello.""#), "{response}");
+        assert!(response.contains(r#""finish_reason":"stop""#), "{response}");
     }
 
     #[tokio::test]

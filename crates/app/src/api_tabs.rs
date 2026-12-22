@@ -164,6 +164,8 @@ struct Streaming {
     parts_total: usize,
     /// Files that aren't text (images) go with the last part.
     last_part_files: Vec<webview::Attachment>,
+    /// Copilot refused to call a tool and has been asked once more.
+    nudged: bool,
 }
 
 impl Streaming {
@@ -208,6 +210,9 @@ struct ApiTab {
     queue: VecDeque<Task>,
     state: State,
     assembler: TurnAssembler,
+    /// The chat hub gave text for the current turn (so a reply read from the
+    /// M365 page is ignored).
+    hub_text: bool,
     created: Instant,
     last_used: Instant,
 }
@@ -555,6 +560,7 @@ impl Manager {
             queue: VecDeque::new(),
             state: State::Idle,
             assembler: TurnAssembler::new(),
+            hub_text: false,
             created: now,
             last_used: now,
         });
@@ -647,12 +653,37 @@ impl Manager {
             }
             PageEvent::Frame { data } => {
                 for chat_event in tab.assembler.feed(&data) {
+                    match &chat_event {
+                        ChatEvent::BotText { .. } => tab.hub_text = true,
+                        // M365: a hub that ended the turn without text we
+                        // understood leaves the answer to the page reading.
+                        ChatEvent::TurnCompleted { .. } if webview::site() == webview::Site::M365 && !tab.hub_text => {
+                            continue;
+                        }
+                        _ => {}
+                    }
                     on_chat_event(tab, chat_event, &main);
+                }
+            }
+            PageEvent::DomReply { text, done, error } => {
+                // Page text can be rewritten as it renders, and only growing text
+                // can be streamed, so the API gets the finished reply in one go.
+                if let (false, false, State::Streaming(s)) = (done, text.is_empty(), &mut tab.state) {
+                    // Copilot is answering: keep the "no reply yet" timeout away.
+                    s.last_text.get_or_insert_with(Instant::now);
+                }
+                if done && !tab.hub_text && matches!(tab.state, State::Streaming(_)) {
+                    if !text.is_empty() {
+                        let message_id = "page-reply".to_string();
+                        on_chat_event(tab, ChatEvent::BotText { message_id, text }, &main);
+                    }
+                    on_chat_event(tab, ChatEvent::TurnCompleted { error }, &main);
                 }
             }
             PageEvent::SendResult { too_long: Some(true), limit, .. } => {
                 start_parts(tab, limit.unwrap_or(128_000));
             }
+            PageEvent::SendResult { ok: true, .. } => tab.hub_text = false,
             PageEvent::SendResult { ok: false, error, .. } => {
                 if matches!(tab.state, State::Streaming(_)) {
                     fail_or_retry(tab, &error.unwrap_or_else(|| "Couldn't send".into()));
@@ -913,6 +944,7 @@ fn start_next(tab: &mut ApiTab, next_request: &mut u64) {
                 parts: Default::default(),
                 parts_total: 0,
                 last_part_files: Vec::new(),
+                nudged: false,
             }));
         }
     }
@@ -956,9 +988,44 @@ fn on_chat_event(tab: &mut ApiTab, event: ChatEvent, main: &flume::Sender<MainOp
         ChatEvent::Progress { .. } | ChatEvent::Turns { .. } | ChatEvent::Suggestions(_) => {}
         ChatEvent::TurnCompleted { error } => match error {
             Some(error) if s.last_text.is_none() => fail_or_retry(tab, &error),
+            None if wants_nudge(s) => nudge(tab),
             error => finish(tab, error, main),
         },
     }
+}
+
+/// Copilot answered a request with tools without calling one, saying it can't
+/// (or a call was required), and hasn't been asked again yet.
+fn wants_nudge(s: &Streaming) -> bool {
+    !s.job.tools.is_empty()
+        && !s.nudged
+        && api::tools::needs_nudge(&api::tools::parse(&s.answer(), &s.job.tools), &s.job.tool_choice)
+}
+
+/// Ask Copilot again, making clear it only has to format the call for the
+/// agent to run. Its refusal is dropped from the answer.
+fn nudge(tab: &mut ApiTab) {
+    let State::Streaming(s) = &mut tab.state else {
+        return;
+    };
+    log::info!("API request {}: Copilot didn't call a tool; asking it to format the call", s.job.id);
+    s.nudged = true;
+    let _ = s.job.events.send(JobEvent::Reset);
+    s.sent.clear();
+    s.order.clear();
+    s.since = Instant::now();
+    tab.assembler = TurnAssembler::new();
+    tab.tab.send_message(
+        s.request,
+        &api::tools::nudge(),
+        &[],
+        &webview::SendOptions {
+            new_chat: false,
+            files_as_text: false,
+            mode: Some(webview::Mode::from_name(&s.job.model)),
+            split_if_too_long: false,
+        },
+    );
 }
 
 /// The page found the documents too long for one message: split them and send
@@ -1059,8 +1126,13 @@ fn finish(tab: &mut ApiTab, error: Option<String>, main: &flume::Sender<MainOp>)
         }
         None => {
             let _ = s.job.events.send(JobEvent::Done);
-            let answer = s.answer();
+            let mut answer = s.answer();
             let job = s.job;
+            if !job.tools.is_empty() {
+                // As the client will send it back: its text, then its calls.
+                let parsed = api::tools::parse(&answer, &job.tools);
+                answer = api::tools::render_assistant(&parsed.text, &parsed.calls);
+            }
             let mut transcript = job.history;
             transcript.push(Turn {
                 role: Role::User,

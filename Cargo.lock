@@ -1035,6 +1035,7 @@ dependencies = [
  "log",
  "pdf-extract",
  "roxmltree",
+ "serde",
  "serde_json",
  "uuid",
  "zip",

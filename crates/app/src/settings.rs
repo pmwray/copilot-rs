@@ -69,6 +69,40 @@ pub fn save_mode(mode: webview::Mode) {
     set("mode", json!(mode.key()));
 }
 
+/// Let Copilot use tools in the window's chat.
+pub fn tools_enabled() -> bool {
+    get("tools_enabled").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+pub fn save_tools_enabled(on: bool) {
+    set("tools_enabled", json!(on));
+}
+
+/// Which Copilot to use (takes effect at the next start). `COPILOT_SITE=m365`
+/// overrides it for one run.
+pub fn site() -> webview::Site {
+    std::env::var("COPILOT_SITE")
+        .ok()
+        .or_else(|| get("site").and_then(|v| v.as_str().map(str::to_string)))
+        .map(|key| webview::Site::from_key(&key))
+        .unwrap_or_default()
+}
+
+pub fn save_site(site: webview::Site) {
+    set("site", json!(site.key()));
+}
+
+/// Record socket and request traffic to capture.log (takes effect at the next
+/// start). `COPILOT_CAPTURE=1` turns it on for one run.
+pub fn capture() -> bool {
+    std::env::var("COPILOT_CAPTURE").is_ok_and(|v| v == "1")
+        || get("capture").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+pub fn save_capture(on: bool) {
+    set("capture", json!(on));
+}
+
 /// Show line numbers beside code blocks in replies.
 pub fn line_numbers() -> bool {
     get("line_numbers").and_then(|v| v.as_bool()).unwrap_or(false)

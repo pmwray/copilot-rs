@@ -22,8 +22,10 @@ impl ChatView {
         if !self.streaming || self.stopping {
             return;
         }
-        // Stopping also stops a document going in parts.
+        // Stopping also stops a document going in parts, and tool results
+        // going back to Copilot by themselves.
         self.cancel_parts();
+        self.halt_tools();
         if self.retry_pending {
             // Nothing is being written yet: just give up on the resend.
             self.retry_pending = false;

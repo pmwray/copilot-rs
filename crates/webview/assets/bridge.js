@@ -25,35 +25,121 @@
     }
     return;
   }
-  if (!/(^|\.)copilot\.(com|microsoft\.com)$/.test(host)) return;
+  // The app says which Copilot it is using (Settings → Copilot service).
+  const SITE = window.__copilotSite === "m365" ? "m365" : "consumer";
+  const CAPTURE = !!window.__copilotCapture;
+  const isConsumerHost = /(^|\.)copilot\.(com|microsoft\.com)$/.test(host);
+  // Microsoft 365 Copilot (work accounts). Experimental: built without access to it.
+  // m365.cloud.microsoft/chat now redirects to copilot.cloud.microsoft/home.
+  const isM365Host = /(^|\.)(copilot\.cloud\.microsoft|m365\.cloud\.microsoft|microsoft365\.com)$/.test(host);
+  if (!(SITE === "m365" ? isM365Host : isConsumerHost)) return;
+
+  // ---- Capture (M365 diagnostics) -------------------------------------------
+  // With capture on, socket addresses and messages and request addresses are
+  // written to a log file, so the M365 protocol can be worked out later. Anything
+  // that looks like a token or key is removed here (and again in Rust).
+  const SECRET_KEY = /token|auth|key|secret|password|signature|sig$|cookie|code$|assertion|proof/i;
+  const redactText = (text) =>
+    String(text)
+      .replace(/eyJ[\w-]{10,}\.[\w-]{10,}(\.[\w-]*)?/g, "[jwt]")
+      .replace(/(bearer|mbi_ssl)\s+[\w.~+\/=-]+/gi, "$1 [redacted]")
+      .replace(/([?&;](?:[\w.-]*(?:token|auth|key|secret|sig|signature|code|assertion)[\w.-]*))=[^&#\s"']*/gi, "$1=[redacted]");
+  const redactJson = (value, depth = 0) => {
+    if (depth > 30 || value === null || typeof value !== "object") {
+      return typeof value === "string" ? redactText(value) : value;
+    }
+    if (Array.isArray(value)) return value.map((v) => redactJson(v, depth + 1));
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = SECRET_KEY.test(k) && typeof v === "string" ? "[redacted]" : redactJson(v, depth + 1);
+    }
+    return out;
+  };
+  // A socket message: SignalR records (JSON ended by 0x1E), plain JSON, or text.
+  const redactMessage = (data) => {
+    if (typeof data !== "string") return `[${(data && (data.byteLength || data.size)) || 0} binary bytes]`;
+    return data
+      .split("\u001e")
+      .map((part) => {
+        if (!part.trim()) return part;
+        try {
+          return JSON.stringify(redactJson(JSON.parse(part)));
+        } catch (_) {
+          return redactText(part);
+        }
+      })
+      .join("\u001e");
+  };
+  let captured = 0;
+  const CAPTURE_LIMIT = 1500;
+  const capture = (what, url, data) => {
+    if (!CAPTURE || captured >= CAPTURE_LIMIT) return;
+    captured++;
+    const entry = { what, url: url ? redactText(url) : undefined };
+    if (data !== undefined) {
+      const text = redactMessage(data);
+      entry.data = text.length > 20000 ? text.slice(0, 20000) + `… [${text.length} characters]` : text;
+    }
+    if (captured === CAPTURE_LIMIT) entry.note = "capture limit reached";
+    post({ kind: "capture", entry });
+  };
 
   // ---- ChatHub socket tap -------------------------------------------------
   const NativeWebSocket = window.WebSocket;
-  const isHub = (url) => /\/m365Copilot\/Chathub\//i.test(String(url));
+  const isHub = (url) => /\/m365Copilot\/Chathub\//i.test(String(url)) || (SITE === "m365" && /chathub/i.test(String(url)));
+  // Hub messages seen since the last send (the M365 page-reading fallback waits for none).
+  let hubMessages = 0;
 
   class TappedWebSocket extends NativeWebSocket {
     constructor(url, protocols) {
       super(url, protocols);
+      const address = String(url);
+      if (CAPTURE) {
+        capture("socket open", address);
+        this.addEventListener("message", (event) => capture("socket receive", address, event.data));
+        this.addEventListener("close", (event) => capture("socket close", address, `code ${event.code}`));
+      }
       if (!isHub(url)) return;
       let conversationId = null;
       try {
-        conversationId = new URL(url).searchParams.get("ConversationId");
+        const params = new URL(url).searchParams;
+        conversationId = params.get("ConversationId") || params.get("conversationId");
       } catch (_) {}
       post({ kind: "hub_open", conversationId });
       this.addEventListener("message", (event) => {
-        if (typeof event.data === "string") post({ kind: "frame", data: event.data });
+        if (typeof event.data === "string") {
+          hubMessages++;
+          post({ kind: "frame", data: event.data });
+        }
       });
       this.addEventListener("close", (event) =>
         post({ kind: "hub_closed", code: event.code })
       );
     }
+    send(data) {
+      if (CAPTURE) capture("socket send", this.url, data);
+      return super.send(data);
+    }
   }
   window.WebSocket = TappedWebSocket;
+  // Server-sent events, in case M365 streams replies that way.
+  if (CAPTURE && window.EventSource) {
+    const NativeEventSource = window.EventSource;
+    window.EventSource = class extends NativeEventSource {
+      constructor(url, config) {
+        super(url, config);
+        capture("event source open", String(url));
+        this.addEventListener("message", (event) => capture("event source message", String(url), event.data));
+      }
+    };
+  }
 
   // ---- DOM state ----------------------------------------------------------
   const composer = () =>
     document.querySelector('[role="textbox"][data-lexical-editor="true"]') ||
-    document.querySelector('[role="textbox"][contenteditable="true"]');
+    document.querySelector("#m365-chat-editor-target-element") ||
+    document.querySelector('[role="textbox"][contenteditable="true"]') ||
+    (SITE === "m365" ? document.querySelector('[contenteditable="true"][aria-label*="message" i]') : null);
   const sendButton = () => document.querySelector('button[aria-label="Send"]');
   // Shown in place of Send while Copilot is answering ("Stop generating").
   const stopButton = () =>
@@ -104,7 +190,9 @@
   const newChatButton = () =>
     document.querySelector('a[aria-label="New" i], button[aria-label="New" i]') ||
     document.querySelector('a[aria-label^="New chat" i], button[aria-label^="New chat" i]') ||
-    document.querySelector('a[href="/home"], a[href^="/home?"]');
+    document.querySelector('a[href="/home"], a[href^="/home?"]') ||
+    [...document.querySelectorAll("a,button")].find((el) => /^\s*new chat\s*$/i.test(el.innerText || ""));
+  const HOME_PATH = "/home";
 
   const challengeVisible = () => {
     if (document.querySelector('iframe[src*="challenges.cloudflare.com"]')) {
@@ -279,6 +367,12 @@
     try {
       // A string, a URL object or a Request.
       const url = input instanceof Request ? input.url : input ? String(input) : "";
+      if (CAPTURE && url) {
+        const method = (init && init.method) || (input instanceof Request ? input.method : "GET");
+        // Bodies only for chat-looking requests: they may carry the message format.
+        const body = init && typeof init.body === "string" && /chat|conversation|copilot|turn|message/i.test(url) ? init.body : undefined;
+        capture(`request ${method} -> ${response.status}`, url, body);
+      }
       if (url && /\/m365Copilot\/UsageStatus/i.test(url)) {
         // Keep the page's own request so it can be asked again after each turn.
         lastUsageRequest = {
@@ -482,6 +576,49 @@
       }
     }
     return turns;
+  };
+  // ---- M365: reading the reply from the page ------------------------------------
+  // Until M365's socket messages are known, the reply is read from the page as
+  // Markdown and reported as it grows; it is done once Stop has gone and the text
+  // has stopped changing. The app ignores this when the chat hub gave the answer.
+  const lastReplyElement = () => {
+    const replies = document.querySelectorAll('[data-testid="markdown-reply"]');
+    if (replies.length) return replies[replies.length - 1];
+    const containers = [...document.querySelectorAll('[id^="chatMessageContainer"]')].filter((el) =>
+      /copilot said:/i.test(el.innerText || "")
+    );
+    return containers.length ? containers[containers.length - 1] : null;
+  };
+  const replyMarkdown = (el) => {
+    let text = toMarkdown(el);
+    const said = text.search(/copilot said:/i);
+    if (said >= 0) text = text.slice(said + "Copilot said:".length);
+    return text.trim();
+  };
+  let domWatch = 0;
+  const watchDomReply = async (before) => {
+    const watch = ++domWatch;
+    const start = Date.now();
+    let last = "";
+    let changedAt = 0;
+    await sleep(1000);
+    while (watch === domWatch && Date.now() - start < 600000) {
+      const el = lastReplyElement();
+      const text = el ? replyMarkdown(el) : "";
+      const fresh = text && !(el === before.el && text === before.text);
+      if (fresh && text !== last) {
+        last = text;
+        changedAt = Date.now();
+        post({ kind: "dom_reply", text, done: false });
+      } else if (fresh && !stopButton() && Date.now() - changedAt > 2500) {
+        post({ kind: "dom_reply", text, done: true });
+        return;
+      }
+      await sleep(500);
+    }
+    if (watch === domWatch) {
+      post({ kind: "dom_reply", text: last, done: true, error: last ? null : "No reply appeared on the M365 page within 10 minutes" });
+    }
   };
   // Once a conversation page has loaded, wait for its messages to stop changing, then report.
   const reportTranscriptWhenStable = async () => {
@@ -849,6 +986,9 @@
         // Press Send and check it went (the box empties or the page moves to the
         // conversation); a page that is still settling can ignore the first click.
         const pathBefore = location.pathname;
+        const replyBefore = { el: lastReplyElement(), text: "" };
+        if (replyBefore.el) replyBefore.text = replyMarkdown(replyBefore.el);
+        hubMessages = 0;
         const sent = () => squash(boxText()) === "" || location.pathname !== pathBefore;
         let ok = false;
         const pressEnter = () => {
@@ -872,6 +1012,7 @@
         }
         if (!ok) throw new Error("Copilot didn't send the message (Send was pressed but nothing happened)");
         post({ kind: "send_result", id, ok: true, chars: text.length });
+        if (SITE === "m365") watchDomReply(replyBefore);
       } catch (error) {
         post({ kind: "send_result", id, ok: false, error: String((error && error.message) || error) });
       }
@@ -879,8 +1020,9 @@
 
     newChat() {
       const button = newChatButton();
+      domWatch++;
       if (button) button.click();
-      else location.assign("/home");
+      else location.assign(HOME_PATH);
     },
 
     openConversation(id) {
@@ -1023,6 +1165,7 @@
       }
       button.click();
       const gone = await waitFor(() => !stopButton(), 5000);
+      domWatch++;
       post({ kind: "stopped", ok: true, error: gone ? null : "Stop was pressed but Copilot is still answering" });
     },
     async refreshUsage() {
@@ -1058,4 +1201,30 @@
   };
 
   post({ kind: "bridge_loaded", url: location.origin + location.pathname });
+
+  // With capture on, note which of the page parts the bridge relies on it found.
+  // Only labels of controls around the composer are kept, not conversation text.
+  if (CAPTURE) {
+    setTimeout(() => {
+      const box = composer();
+      let area = box;
+      for (let i = 0; area && i < 6; i++) area = area.parentElement;
+      const labels = area
+        ? [...area.querySelectorAll("button,[role=button]")]
+            .map((b) => (b.getAttribute("aria-label") || b.getAttribute("data-testid") || "").slice(0, 60))
+            .filter(Boolean)
+        : [];
+      capture("page parts", location.origin + location.pathname, JSON.stringify({
+        composer: box ? `${box.tagName.toLowerCase()}#${box.id || ""} role=${box.getAttribute("role")} lexical=${box.getAttribute("data-lexical-editor")}` : null,
+        sendButton: !!sendButton(),
+        newChatButton: newChatButton() ? (newChatButton().getAttribute("aria-label") || newChatButton().innerText || "").trim().slice(0, 40) : null,
+        modePicker: currentMode(),
+        chatMessageTestIds: document.querySelectorAll('[data-testid="m365-chat-llm-web-ui-chat-message"]').length,
+        markdownReplies: document.querySelectorAll('[data-testid="markdown-reply"]').length,
+        chatMessageContainers: document.querySelectorAll('[id^="chatMessageContainer"]').length,
+        uploadInput: !!fileInput(),
+        controlsNearComposer: labels,
+      }));
+    }, 8000);
+  }
 })();

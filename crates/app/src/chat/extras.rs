@@ -252,9 +252,14 @@ impl ChatView {
         message: &Message,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let text = message.text.clone();
+        // What you typed, without the tool instructions sent along with it.
+        let text = if message.role == Role::User {
+            Self::shown_user_text(&message.text)
+        } else {
+            message.text.clone()
+        };
         let id = message.id as usize;
-        let copied = self.copied.as_ref() == Some(&message.text) && !text.is_empty();
+        let copied = self.copied.as_ref() == Some(&text) && !text.is_empty();
         let last_reply = message.role == Role::Assistant
             && self.messages[index + 1..].iter().all(|m| m.role == Role::Notice);
         let can_retry = last_reply && !self.streaming && self.connection == Connection::Ready;

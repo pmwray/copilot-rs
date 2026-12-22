@@ -1,11 +1,11 @@
 //! The settings cog menu and the settings page.
 
 use gpui::{
-    Anchor, Context, IntoElement, ParentElement as _, SharedString, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    Anchor, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Icon, Sizable as _, h_flex,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, h_flex,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     input::Input,
@@ -124,7 +124,9 @@ impl ChatView {
         let help = |text: SharedString| div().text_xs().text_color(theme.muted_foreground).child(text);
 
         v_flex()
+            .id("settings-page")
             .size_full()
+            .overflow_y_scroll()
             .p_6()
             .gap_6()
             .child(
@@ -142,6 +144,7 @@ impl ChatView {
                             })),
                     ),
             )
+            .child(self.render_service_settings(cx))
             .child(
                 v_flex()
                     .gap_2()
@@ -208,5 +211,140 @@ impl ChatView {
                             .into(),
                     )),
             )
+            .child(self.render_tools_settings(cx))
+    }
+
+    fn render_service_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let help = |text: SharedString| div().text_xs().text_color(theme.muted_foreground).child(text);
+        let running = webview::site();
+        let saved_site = crate::settings::site();
+        let saved_capture = crate::settings::capture();
+        let restart = saved_site != running;
+        v_flex()
+            .gap_2()
+            .max_w(px(620.))
+            .child(div().text_lg().child("Copilot service"))
+            .child(help(format!("Using {}.", running.label()).into()))
+            .child(
+                Checkbox::new("site-m365")
+                    .label("Use Microsoft 365 Copilot (work account) — experimental")
+                    .checked(saved_site == webview::Site::M365)
+                    .on_click(|checked, window, _| {
+                        crate::settings::save_site(if *checked { webview::Site::M365 } else { webview::Site::Consumer });
+                        window.refresh();
+                    }),
+            )
+            .child(help(
+                "Opens copilot.cloud.microsoft instead of copilot.com; sign in with your work \
+                 account when its page appears. Built without access to M365 Copilot, so sending \
+                 and reading replies are a best guess: replies are read from the page. History, \
+                 usage, modes and rename/delete may not work. Check your organisation allows \
+                 tools like this before using it."
+                    .into(),
+            ))
+            .child(
+                Checkbox::new("capture")
+                    .label("Record a capture (socket and request traffic, tokens removed)")
+                    .checked(saved_capture)
+                    .on_click(|checked, window, _| {
+                        crate::settings::save_capture(*checked);
+                        window.refresh();
+                    }),
+            )
+            .child(help(
+                format!(
+                    "Writes {} so the M365 protocol can be worked out. It holds the text of the \
+                     messages sent while it records, so record only a harmless test chat, and \
+                     check it before sharing it. Turn it off afterwards.",
+                    webview::capture_path().display()
+                )
+                .into(),
+            ))
+            .child(
+                h_flex().gap_2().child(
+                    Button::new("open-capture-folder")
+                        .label("Open the capture folder")
+                        .on_click(|_, _, cx| cx.open_with_system(&webview::app_data_dir())),
+                ),
+            )
+            .when(restart || saved_capture != webview::capturing(), |this| {
+                this.child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.warning)
+                        .child("Restart the app for this to take effect."),
+                )
+            })
+    }
+
+    fn render_tools_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let help = |text: SharedString| div().text_xs().text_color(theme.muted_foreground).child(text);
+        let view = cx.entity().downgrade();
+        let status: Vec<SharedString> = match (&self.toolbox, self.toolbox_loading) {
+            (_, true) => vec!["Loading tools…".into()],
+            (None, false) => vec!["Not loaded (tools are off).".into()],
+            (Some(toolbox), false) => std::iter::once(format!("Workspace folder: {}", toolbox.workspace.display()))
+                .chain(toolbox.sources.iter().cloned())
+                .map(SharedString::from)
+                .collect(),
+        };
+        let problems: Vec<SharedString> = self
+            .toolbox
+            .as_ref()
+            .map(|t| t.problems.iter().cloned().map(SharedString::from).collect())
+            .unwrap_or_default();
+        v_flex()
+            .gap_2()
+            .max_w(px(620.))
+            .child(div().text_lg().child("Tools"))
+            .child(
+                Checkbox::new("tools-on")
+                    .label("Let Copilot use tools in this window's chat")
+                    .checked(self.tools_on)
+                    .on_click(move |_, _, cx| {
+                        let _ = view.update(cx, |this, cx| this.toggle_tools(cx));
+                    }),
+            )
+            .child(help(
+                "Copilot can run PowerShell, cmd and bash scripts, read and edit files, and use the \
+                 MCP servers and command-line programs listed in tools.json. Every call shows in the \
+                 chat and waits for Allow, unless you chose \"Always allow\" for that tool. Each round \
+                 of results is another Copilot message."
+                    .into(),
+            ))
+            .children(status.into_iter().map(|line| div().text_sm().child(line)))
+            .children(problems.into_iter().map(|line| div().text_sm().text_color(theme.danger).child(line)))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("open-tools-json")
+                            .outline()
+                            .label("Open tools.json")
+                            .on_click(cx.listener(|this, _, _, cx| match crate::tools::ensure_config() {
+                                Ok(path) => cx.open_with_system(&path),
+                                Err(error) => {
+                                    this.settings_note = Some((false, format!("Couldn't create tools.json: {error}").into()));
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("reload-tools")
+                            .outline()
+                            .label("Reload tools")
+                            .disabled(!self.tools_on || self.toolbox_loading)
+                            .on_click(cx.listener(|this, _, _, cx| this.reload_tools(cx))),
+                    ),
+            )
+            .child(help(
+                "tools.json: \"workspace\" (where relative paths start; default your user folder), \
+                 \"builtin\" (true/false), \"alwaysAllow\" (tool names), \"mcpServers\" (the same format \
+                 as Claude and VS Code) and \"commands\" (programs with {placeholders} in their args). \
+                 Reload after editing it."
+                    .into(),
+            ))
     }
 }

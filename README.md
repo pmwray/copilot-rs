@@ -74,6 +74,56 @@ A native Microsoft Copilot (consumer, copilot.com) desktop client written in Rus
   note saying how much was included. Images, and old .doc/.xls/.ppt files, still need
   the upload.
 
+### Tools in the chat
+
+Click **Tools off** beside the mode picker (or tick **Settings → Let Copilot use tools**)
+and Copilot can work on your PC. Its tools are described in your first message; when
+it asks for one, the call shows as a card under its reply with **Allow**, **Always
+allow this tool** and **Deny**. The result shows in the card and goes back to Copilot
+by itself, round after round, until Copilot answers without calling a tool (at most 20
+rounds per message from you; **Stop** ends it). If Copilot says it can't run tools, the
+app tells it once that it only has to write the call for the app to run.
+
+Built in:
+
+| Tool | Does |
+| --- | --- |
+| `run_script` | Runs a PowerShell, cmd or bash (Git for Windows) script; gives the exit code, output and errors. Stops it after `timeout_seconds` (default 120, at most 600). |
+| `read_file` | Reads a text file with line numbers, all of it or a line range. |
+| `write_file` | Creates a file or replaces its contents. |
+| `edit_lines` | Replaces a range of lines (or deletes them, or inserts before a line). Keeps the file's line endings. |
+| `replace_text` | Replaces exact text, which must appear once (or every time, with `replace_all`). |
+| `list_directory` | Lists a folder. |
+
+More tools come from `tools.json` in the app's data folder (**Settings → Open
+tools.json**; **Reload tools** after editing):
+
+```json
+{
+  "workspace": "C:\\Users\\me\\projects\\game",
+  "builtin": true,
+  "alwaysAllow": ["read_file", "list_directory"],
+  "mcpServers": {
+    "filesystem": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "C:\\Users\\me\\projects"] }
+  },
+  "commands": [
+    { "name": "git_log", "description": "Recent commits", "command": "git", "args": ["log", "--oneline", "-n", "{count}"] }
+  ]
+}
+```
+
+* `workspace`: where relative paths start and scripts run (default: your user folder).
+* `mcpServers`: local MCP servers, in the format Claude, VS Code and Cursor use
+  (`command`, `args`, `env`, `cwd`, `disabled`). Their tools are named
+  `<server>__<tool>`. Each server runs while the app does.
+* `commands`: programs offered as tools. `{name}` placeholders in `args` become the
+  tool's arguments (strings unless you give a `parameters` JSON Schema); an argument
+  that is only a placeholder is left out when Copilot doesn't give it. The program is
+  started directly, never through a shell, so values can't add commands.
+* `alwaysAllow`: tools that run without asking. **Always allow this tool** adds to it.
+
+Everything a tool reads or prints goes to Copilot (Microsoft), so allow calls with care.
+
 ## Build & run (Windows)
 
 Requires Rust 1.90+ and the WebView2 runtime (preinstalled on Windows 11).
@@ -183,9 +233,21 @@ How requests map onto Copilot:
   `file_data` may be bare base64). Word, Excel, PowerPoint, PDF and text files are
   uploaded when Copilot takes uploads and pasted in as Markdown when it doesn't; too
   long for one message, they go in parts and only the final answer is returned.
-  `file_id` isn't supported (there is no `/v1/files`). Tools/function calling, `temperature`, `max_tokens` and similar
-  parameters are accepted but ignored: Copilot doesn't support them. Token usage is
-  reported as 0.
+  `file_id` isn't supported (there is no `/v1/files`). `temperature`, `max_tokens` and
+  similar parameters are accepted but ignored: Copilot doesn't support them. Token usage
+  is reported as 0.
+* **Tools (function calling)** work as in OpenAI's API, by emulation. Send `tools`
+  (and optionally `tool_choice`: `auto`, `none`, `required` or a named function); the
+  answer comes back with `tool_calls` and `finish_reason: "tool_calls"` when Copilot
+  wants one run. Your program runs it and sends the result as a `role: "tool"` message
+  (with `tool_call_id`), and Copilot carries on. Behind the scenes the tools are
+  described in the prompt and Copilot writes each call as a `tool_call` code block,
+  which the API turns into `tool_calls`. If Copilot answers that it can't run tools,
+  it is asked once more, told that it only has to format the call for the agent to
+  run; that usually works, and only the second answer is returned. With tools on
+  offer, a streamed answer arrives in one go at the end, since a call can't be told
+  from prose until the reply is complete. Each round of tool results is another
+  Copilot message.
 * If Copilot shows a "verify you are human" check, that tab's window pops up and the
   request waits until you tick it.
 * **Watching the API tabs:** the sidebar lists each open API tab with its owner (such
@@ -257,6 +319,29 @@ out; the app then presses copilot.com's **Sign in** button itself and the accoun
 sign-in completes without input. The window only appears if Microsoft actually asks
 you for something. On exit the pages are closed cleanly so WebView2 saves its cookies.
 
+## Microsoft 365 Copilot (experimental)
+
+**Settings → Use Microsoft 365 Copilot (work account)** (or `COPILOT_SITE=m365` for one
+run) points the app at `copilot.cloud.microsoft`, where `m365.cloud.microsoft/chat`
+now redirects. Restart the app after changing it, and sign in with your work account
+when its page appears. That site serves the same web app as copilot.com (the same
+pages, composer, Send and New buttons, mode picker and upload control), so sending
+works the same way. It was built without a work account, though, so:
+
+* Replies are read from the chat hub when it answers in copilot.com's format, and
+  otherwise from the page itself (as Markdown, finished once **Stop** has gone and the
+  text has settled). Read from the page, the window still shows the reply as it grows,
+  but API clients get it in one go at the end.
+* History, usage, rename/delete and opening saved conversations may not work.
+* Check your organisation allows tools like this before using it at work.
+
+**Record a capture** (Settings, or `COPILOT_CAPTURE=1` for one run) writes socket
+addresses and messages, request addresses and a summary of the page parts the app
+found to `capture.log` in the data folder, so the work protocol can be worked out.
+Anything that looks like a token (JWTs, bearer values, secret-looking parameters and
+fields) is removed. It still holds the text of messages sent while it records, so
+record a harmless test chat only, read it before sharing it, and turn it off after.
+
 ## Themes
 
 The default theme is **Slate** (slate grey, white text, orange accent); **Slate Light**
@@ -278,6 +363,8 @@ The copilot.com page windows use the same icon.
 ## Status
 
 Early prototype: streaming replies, markdown, new chat, conversation history,
-attachments, rename/delete, themes, local OpenAI-compatible API with per-session tabs.
+attachments, rename/delete, themes, local OpenAI-compatible API with per-session tabs,
+tools (built-in script and file tools, MCP servers, registered commands) in the chat
+and tool calling through the API.
 Not yet: citations, pictures in API replies, Deep Research.
 Unofficial — not affiliated with Microsoft.

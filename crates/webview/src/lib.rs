@@ -27,7 +27,169 @@ use tao::window::{Window, WindowBuilder, WindowId};
 use wry::{WebContext, WebView, WebViewBuilder};
 
 pub const COPILOT_URL: &str = "https://copilot.com/";
+/// Microsoft 365 Copilot (m365.cloud.microsoft/chat redirects here).
+pub const M365_URL: &str = "https://copilot.cloud.microsoft/";
 const BRIDGE_JS: &str = include_str!("../assets/bridge.js");
+
+/// Which Copilot the pages use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Site {
+    /// Copilot for personal Microsoft accounts (copilot.com).
+    #[default]
+    Consumer,
+    /// Microsoft 365 Copilot for work accounts. Experimental.
+    M365,
+}
+
+impl Site {
+    pub fn key(self) -> &'static str {
+        match self {
+            Site::Consumer => "consumer",
+            Site::M365 => "m365",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Site {
+        if key.eq_ignore_ascii_case("m365") {
+            Site::M365
+        } else {
+            Site::Consumer
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Site::Consumer => "Copilot (personal account)",
+            Site::M365 => "Microsoft 365 Copilot (work account, experimental)",
+        }
+    }
+
+    pub fn home_url(self) -> &'static str {
+        match self {
+            Site::Consumer => COPILOT_URL,
+            Site::M365 => M365_URL,
+        }
+    }
+
+    /// The page for a saved conversation. (The M365 address is a guess.)
+    pub fn conversation_url(self, id: &str) -> String {
+        match self {
+            Site::Consumer => format!("{COPILOT_URL}chat/conversation/{id}"),
+            Site::M365 => format!("{M365_URL}chat/conversation/{id}"),
+        }
+    }
+}
+
+static SITE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static CAPTURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Choose the Copilot and whether to record a capture, before opening pages.
+pub fn configure(site: Site, capture: bool) {
+    SITE.store(if site == Site::M365 { 1 } else { 0 }, Ordering::Relaxed);
+    CAPTURE.store(capture, Ordering::Relaxed);
+}
+
+/// The Copilot chosen with [`configure`].
+pub fn site() -> Site {
+    if SITE.load(Ordering::Relaxed) == 1 { Site::M365 } else { Site::Consumer }
+}
+
+/// Whether this run records a capture.
+pub fn capturing() -> bool {
+    CAPTURE.load(Ordering::Relaxed)
+}
+
+/// Where a capture is written (Settings → Record a capture).
+pub fn capture_path() -> PathBuf {
+    app_data_dir().join("capture.log")
+}
+
+fn init_script() -> String {
+    format!(
+        "window.__copilotSite = {};\nwindow.__copilotCapture = {};\n{BRIDGE_JS}",
+        js_string(site().key()),
+        CAPTURE.load(Ordering::Relaxed)
+    )
+}
+
+/// Remove anything that looks like a token from capture text: JWTs, bearer
+/// values and secret-looking query parameters. (The bridge does this too.)
+pub fn redact(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let token_char = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'+' | b'/' | b'=');
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &text[i..];
+        // JWTs start with "eyJ" (base64 of '{"').
+        if rest.starts_with("eyJ") {
+            let len = rest.bytes().take_while(|&b| token_char(b)).count();
+            if len >= 30 && rest[..len].contains('.') {
+                out.push_str("[jwt]");
+                i += len;
+                continue;
+            }
+        }
+        let lower: String = rest.chars().take(8).collect::<String>().to_ascii_lowercase();
+        if lower.starts_with("bearer ") {
+            let len = rest[7..].bytes().take_while(|&b| token_char(b)).count();
+            if len > 0 {
+                out.push_str(&rest[..7]);
+                out.push_str("[redacted]");
+                i += 7 + len;
+                continue;
+            }
+        }
+        // name=value in an address, where the name looks secret.
+        if matches!(bytes[i], b'?' | b'&' | b';') {
+            let name_len = rest[1..]
+                .bytes()
+                .take_while(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                .count();
+            let name = &rest[1..1 + name_len];
+            if rest[1 + name_len..].starts_with('=') && is_secret_name(name) {
+                out.push_str(&rest[..2 + name_len]);
+                out.push_str("[redacted]");
+                let value_len = rest[2 + name_len..]
+                    .bytes()
+                    .take_while(|&b| !matches!(b, b'&' | b'#' | b'"' | b'\'' | b' ' | b'\n'))
+                    .count();
+                i += 2 + name_len + value_len;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_secret_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["token", "auth", "key", "secret", "sig", "code", "assertion", "password"]
+        .iter()
+        .any(|word| name.contains(word))
+}
+
+fn append_capture(entry: &serde_json::Value) {
+    use std::io::Write as _;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let line = redact(&serde_json::json!({ "ms": now, "entry": entry }).to_string());
+    let path = capture_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(mut file) => {
+            let _ = writeln!(file, "{line}");
+        }
+        Err(error) => log::warn!("couldn't write the capture: {error}"),
+    }
+}
 
 pub type TabId = u64;
 
@@ -107,6 +269,16 @@ pub enum PageEvent {
         /// The name Copilot stored, after a rename.
         title: Option<String>,
     },
+    /// M365: the latest reply as read from the page (Markdown), while the chat
+    /// hub's messages aren't understood. `done` once it has finished.
+    DomReply {
+        text: String,
+        done: bool,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    /// One capture entry (written to [`capture_path`], never passed on).
+    Capture { entry: serde_json::Value },
     /// Diagnostic text from the bridge.
     Log { message: String },
     /// Something the user should know about a send (e.g. documents were pasted
@@ -416,9 +588,9 @@ impl Tab {
         ));
     }
 
-    /// Load copilot.com again from the start (refreshes the web session).
+    /// Load Copilot again from the start (refreshes the web session).
     pub fn reload(&self) {
-        self.navigate(COPILOT_URL);
+        self.navigate(site().home_url());
     }
 
     pub fn navigate(&self, url: &str) {
@@ -619,12 +791,13 @@ fn open_page(
 
     let ipc_events = events.clone();
     let webview = WebViewBuilder::new_with_web_context(context)
-        .with_url(COPILOT_URL)
-        .with_initialization_script(BRIDGE_JS)
+        .with_url(site().home_url())
+        .with_initialization_script(&init_script())
         .with_devtools(cfg!(debug_assertions))
         .with_ipc_handler(move |request| {
             let body = request.body();
             match serde_json::from_str::<PageEvent>(body) {
+                Ok(PageEvent::Capture { entry }) => append_capture(&entry),
                 Ok(event) => {
                     let _ = ipc_events.send(event);
                 }
@@ -658,6 +831,31 @@ mod tests {
         );
         assert_eq!(strip_image_markers(text), "Native sheet:\n\nPreview:");
         assert_eq!(split_image_markers("plain"), vec![Segment::Text("plain")]);
+    }
+
+    #[test]
+    fn capture_text_is_redacted() {
+        let jwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlLXZhbHVl";
+        let text = format!(
+            "wss://substrate.office.com/m365Copilot/Chathub/x?ClientRequestId=1&access_token={jwt}&variants=a \
+             {{\"authorization\":\"Bearer abc.def-123\",\"t\":\"{jwt}\"}} ?code=xyz#f"
+        );
+        let out = redact(&text);
+        assert!(!out.contains("eyJhbG"), "{out}");
+        assert!(!out.contains("abc.def-123"), "{out}");
+        assert!(!out.contains("xyz"), "{out}");
+        assert!(out.contains("ClientRequestId=1"), "{out}");
+        assert!(out.contains("access_token=[redacted]&variants=a"), "{out}");
+        assert!(out.contains("Bearer [redacted]"), "{out}");
+        assert_eq!(redact("héllo eyJshort"), "héllo eyJshort");
+    }
+
+    #[test]
+    fn sites() {
+        assert_eq!(Site::from_key("m365"), Site::M365);
+        assert_eq!(Site::from_key("anything"), Site::Consumer);
+        assert!(Site::M365.home_url().starts_with("https://copilot.cloud.microsoft"));
+        assert!(Site::Consumer.conversation_url("abc").ends_with("/chat/conversation/abc"));
     }
 
     #[test]

@@ -8,6 +8,7 @@ mod chat;
 mod documents;
 mod settings;
 mod theme;
+mod tools;
 mod usage;
 
 use std::time::Duration;
@@ -17,6 +18,14 @@ use gpui_component::Root;
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+
+    let site = settings::site();
+    let capture = settings::capture();
+    webview::configure(site, capture);
+    log::info!("using {}{}", site.label(), if capture { "; recording a capture" } else { "" });
+    if capture {
+        log::info!("capture file: {}", webview::capture_path().display());
+    }
 
     let host = match webview::spawn() {
         Ok(host) => host,
