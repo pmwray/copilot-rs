@@ -1,0 +1,14 @@
+[package]
+name = "copilot-webview"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+flume.workspace = true
+log.workspace = true
+directories.workspace = true
+wry.workspace = true
+tao.workspace = true

@@ -1,0 +1,36 @@
+[workspace]
+members = ["crates/*"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+gpui = "=0.3.0"
+gpui-component = "=1.1.0"
+gpui_platform = "=0.3.0"
+wry = "0.58"
+tao = "0.38"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+flume = "0.11"
+log = "0.4"
+env_logger = "0.11"
+directories = "6"
+uuid = { version = "1", features = ["v4"] }
+base64 = "0.22"
+
+protocol = { path = "crates/protocol", package = "copilot-protocol" }
+webview = { path = "crates/webview", package = "copilot-webview" }
+api = { path = "crates/api", package = "copilot-api" }
+
+# GPUI's full debug info makes PDBs large enough to break older MSVC linkers
+# (LNK1318). Keep line tables for our crates and drop debug info for dependencies.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

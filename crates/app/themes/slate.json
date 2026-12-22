@@ -1,0 +1,151 @@
+{
+  "$schema": "https://github.com/longbridge/gpui-kit/raw/refs/heads/main/.theme-schema.json",
+  "name": "Slate",
+  "author": "copilot-rs",
+  "themes": [
+    {
+      "name": "Slate",
+      "mode": "dark",
+      "radius": 8,
+      "colors": {
+        "background": "#2a3341",
+        "foreground": "#ffffff",
+        "border": "#3c4859",
+        "caret": "#f97316",
+        "ring": "#f97316",
+        "link": "#fb923c",
+        "link.hover": "#fdba74",
+        "link.active": "#f97316",
+        "selection.background": "#f9731659",
+
+        "primary.background": "#f97316",
+        "primary.hover.background": "#fb923c",
+        "primary.active.background": "#ea580c",
+        "primary.foreground": "#ffffff",
+
+        "secondary.background": "#3a4658",
+        "secondary.hover.background": "#445267",
+        "secondary.active.background": "#334052",
+        "secondary.foreground": "#ffffff",
+
+        "accent.background": "#3a4658",
+        "accent.foreground": "#ffffff",
+        "muted.background": "#354152",
+        "muted.foreground": "#a9b6c8",
+
+        "input.border": "#4a576b",
+        "popover.background": "#2f3a49",
+        "popover.foreground": "#ffffff",
+
+        "list.background": "#2a3341",
+        "list.active.background": "#f9731633",
+        "list.active.border": "#f97316",
+        "list.even.background": "#2f394866",
+        "list.head.background": "#2f394866",
+        "list.highlight.foreground": "#fb923c",
+
+        "sidebar.background": "#222a36",
+        "sidebar.foreground": "#ffffff",
+        "sidebar.border": "#3c4859",
+        "sidebar.accent.background": "#323d4d",
+        "sidebar.accent.foreground": "#ffffff",
+        "sidebar.primary.background": "#f97316",
+        "sidebar.primary.foreground": "#ffffff",
+
+        "scrollbar.background": "#00000000",
+        "scrollbar.thumb.background": "#7a879acc",
+        "scrollbar.thumb.hover.background": "#a3afbf",
+
+        "title_bar.background": "#222a36",
+        "title_bar.border": "#3c4859",
+        "window.border": "#3c4859",
+        "tab_bar.background": "#222a36",
+        "tab.active.background": "#2a3341",
+        "tab.active.foreground": "#ffffff",
+        "tab.foreground": "#c7d0dc",
+        "table.background": "#2a3341",
+        "table.row.border": "#3c4859b3",
+        "skeleton.background": "#354152",
+        "switch.background": "#4a576b",
+        "slider.background": "#f97316",
+        "slider.thumb.background": "#ffffff",
+        "progress.bar.background": "#f97316",
+        "drag.border": "#f97316",
+        "drop_target.background": "#f9731626",
+        "overlay": "#0000004d",
+
+        "success.background": "#4ade80",
+        "success.foreground": "#16a34a",
+        "warning.background": "#fbbf24",
+        "warning.foreground": "#d97706",
+        "danger.background": "#f87171",
+        "danger.foreground": "#dc2626",
+        "info.background": "#38bdf8",
+        "info.foreground": "#0284c7"
+      }
+    },
+    {
+      "name": "Slate Light",
+      "mode": "light",
+      "radius": 8,
+      "colors": {
+        "background": "#f8fafc",
+        "foreground": "#0f172a",
+        "border": "#d5dce6",
+        "caret": "#ea580c",
+        "ring": "#f97316",
+        "link": "#ea580c",
+        "link.hover": "#c2410c",
+        "link.active": "#ea580c",
+        "selection.background": "#f9731640",
+
+        "primary.background": "#f97316",
+        "primary.hover.background": "#fb923c",
+        "primary.active.background": "#ea580c",
+        "primary.foreground": "#ffffff",
+
+        "secondary.background": "#e2e8f0",
+        "secondary.hover.background": "#d5dde8",
+        "secondary.active.background": "#cbd5e1",
+        "secondary.foreground": "#0f172a",
+
+        "accent.background": "#e2e8f0",
+        "accent.foreground": "#0f172a",
+        "muted.background": "#eef2f6",
+        "muted.foreground": "#5b6b80",
+
+        "input.border": "#cbd5e1",
+        "popover.background": "#ffffff",
+        "popover.foreground": "#0f172a",
+
+        "list.active.background": "#f9731626",
+        "list.active.border": "#f97316",
+        "list.highlight.foreground": "#ea580c",
+
+        "sidebar.background": "#eef2f6",
+        "sidebar.foreground": "#0f172a",
+        "sidebar.border": "#d5dce6",
+        "sidebar.accent.background": "#e2e8f0",
+        "sidebar.accent.foreground": "#0f172a",
+        "sidebar.primary.background": "#f97316",
+        "sidebar.primary.foreground": "#ffffff",
+
+        "scrollbar.background": "#00000000",
+        "scrollbar.thumb.background": "#94a3b8cc",
+        "scrollbar.thumb.hover.background": "#64748b",
+
+        "title_bar.background": "#eef2f6",
+        "title_bar.border": "#d5dce6",
+        "window.border": "#d5dce6",
+        "progress.bar.background": "#f97316",
+        "drag.border": "#f97316",
+        "drop_target.background": "#f973161f",
+
+        "success.background": "#16a34a",
+        "warning.background": "#d97706",
+        "danger.background": "#dc2626",
+        "info.background": "#0284c7"
+      }
+    }
+  ]
+}

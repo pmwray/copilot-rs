@@ -1,0 +1,1376 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use api::{ApiError, ConversationInfo, ConversationOp, Reply};
+use gpui::{
+    AppContext as _, Context, Entity, ExternalPaths, InteractiveElement as _, IntoElement,
+    ParentElement as _, PathPromptOptions, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div,
+    prelude::FluentBuilder as _, px,
+};
+use gpui_component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, h_flex,
+    button::{Button, ButtonVariants as _},
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    scroll::{ScrollableElement as _, ScrollbarAxis},
+    text::TextView,
+    v_flex,
+};
+use protocol::{ChatEvent, TurnAssembler};
+use webview::{Attachment, COPILOT_URL, HistoryItem, PageEvent, Tab};
+
+use crate::api_tabs::{Control, MainOp, TabSummary};
+use crate::attachments::{PendingAttachment, human_size};
+
+/// How often an idle window touches the web session so it stays fresh.
+const KEEP_ALIVE: Duration = Duration::from_secs(10 * 60);
+/// How long a retry waits for the reloaded page.
+const RETRY_TIMEOUT: Duration = Duration::from_secs(90);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Role {
+    User,
+    Assistant,
+    Notice,
+}
+
+struct Message {
+    id: u64,
+    role: Role,
+    text: SharedString,
+    /// File names sent with a user message.
+    files: Vec<SharedString>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Connection {
+    Starting,
+    SignInNeeded,
+    Ready,
+}
+
+/// A rename or delete waiting for the page to answer.
+enum NavPending {
+    Rename {
+        id: String,
+        title: String,
+        reply: Option<Reply<ConversationInfo>>,
+    },
+    Delete {
+        id: String,
+        reply: Option<Reply<()>>,
+    },
+}
+
+/// The last message sent from the window, kept so it can be retried once if the
+/// web session turns out to have expired.
+struct LastSend {
+    id: u64,
+    text: String,
+    files: Vec<Attachment>,
+    retried: bool,
+    got_text: bool,
+}
+
+pub struct ChatView {
+    page: Tab,
+    composer: Entity<TextareaState>,
+    messages: Vec<Message>,
+    next_id: u64,
+    assembler: TurnAssembler,
+    connection: Connection,
+    challenge: bool,
+    page_visible: bool,
+    /// Set while a turn is in flight.
+    streaming: bool,
+    /// Index into `messages` of the assistant reply being streamed.
+    pending_reply: Option<usize>,
+    progress: Option<SharedString>,
+    scroll: ScrollHandle,
+
+    last_send: Option<LastSend>,
+    /// The page is reloading to refresh the session; resend once it is ready.
+    retry_pending: bool,
+
+    history: Vec<HistoryItem>,
+    history_scroll: ScrollHandle,
+    /// Conversation shown in the transcript, if it is a saved one.
+    active_conversation: Option<String>,
+    /// Conversation we asked the page to open and are waiting on.
+    opening: Option<String>,
+    hovered_chat: Option<String>,
+    renaming: Option<(String, Entity<InputState>)>,
+    confirm_delete: Option<String>,
+    pending_nav: HashMap<u64, NavPending>,
+    next_nav: u64,
+
+    attachments: Vec<PendingAttachment>,
+
+    /// Where the API listens, or why it isn't running.
+    api_status: SharedString,
+    /// What the API tabs are doing.
+    api_tabs_status: SharedString,
+    api_tabs: Vec<TabSummary>,
+    api_control: Option<flume::Sender<Control>>,
+
+    _subscriptions: Vec<Subscription>,
+    _rename_subscription: Option<Subscription>,
+    _event_pump: Task<()>,
+    _main_ops: Option<Task<()>>,
+    _keep_alive: Task<()>,
+    _history_refresh: Option<Task<()>>,
+    _retry_timeout: Option<Task<()>>,
+}
+
+impl ChatView {
+    pub fn new(
+        page: Tab,
+        page_events: flume::Receiver<PageEvent>,
+        main_ops: Option<flume::Receiver<MainOp>>,
+        api_control: Option<flume::Sender<Control>>,
+        api_status: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let composer = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 8)
+                .submit_on_enter(true)
+                .placeholder("Message Copilot  (Enter to send, Shift+Enter for a new line)")
+        });
+
+        let subscriptions = vec![cx.subscribe_in(
+            &composer,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.submit(window, cx);
+                }
+            },
+        )];
+
+        let event_pump = cx.spawn(async move |this, cx| {
+            while let Ok(event) = page_events.recv_async().await {
+                if this
+                    .update(cx, |this, cx| this.on_page_event(event, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let main_ops = main_ops.map(|ops| {
+            cx.spawn(async move |this, cx| {
+                while let Ok(op) = ops.recv_async().await {
+                    if this.update(cx, |this, cx| this.on_main_op(op, cx)).is_err() {
+                        break;
+                    }
+                }
+            })
+        });
+
+        // Touch the session now and then while idle, so it doesn't go stale.
+        let keep_alive = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(KEEP_ALIVE).await;
+                let alive = this.update(cx, |this, _| {
+                    if !this.streaming && this.connection == Connection::Ready {
+                        this.page.refresh_history();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+
+        Self {
+            page,
+            composer,
+            messages: Vec::new(),
+            next_id: 1,
+            assembler: TurnAssembler::new(),
+            connection: Connection::Starting,
+            challenge: false,
+            page_visible: false,
+            streaming: false,
+            pending_reply: None,
+            progress: None,
+            scroll: ScrollHandle::new(),
+            last_send: None,
+            retry_pending: false,
+            history: Vec::new(),
+            history_scroll: ScrollHandle::new(),
+            active_conversation: None,
+            opening: None,
+            hovered_chat: None,
+            renaming: None,
+            confirm_delete: None,
+            pending_nav: HashMap::new(),
+            next_nav: 1,
+            attachments: Vec::new(),
+            api_status,
+            api_tabs_status: SharedString::default(),
+            api_tabs: Vec::new(),
+            api_control,
+            _subscriptions: subscriptions,
+            _rename_subscription: None,
+            _event_pump: event_pump,
+            _main_ops: main_ops,
+            _keep_alive: keep_alive,
+            _history_refresh: None,
+            _retry_timeout: None,
+        }
+    }
+
+    fn push(&mut self, role: Role, text: impl Into<SharedString>) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.messages.push(Message {
+            id,
+            role,
+            text: text.into(),
+            files: Vec::new(),
+        });
+        self.scroll.scroll_to_bottom();
+        self.messages.len() - 1
+    }
+
+    fn set_page_visible(&mut self, visible: bool) {
+        self.page_visible = visible;
+        self.page.set_visible(visible);
+    }
+
+    // ---- Sending ---------------------------------------------------------------
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.composer.read(cx).value().trim().to_string();
+        if (text.is_empty() && self.attachments.is_empty()) || self.streaming {
+            return;
+        }
+        if self.connection != Connection::Ready {
+            self.push(
+                Role::Notice,
+                "Copilot isn't ready yet. Sign in using the page window first.",
+            );
+            cx.notify();
+            return;
+        }
+        self.composer
+            .update(cx, |state, cx| state.set_value("", window, cx));
+
+        let attachments = std::mem::take(&mut self.attachments);
+        let index = self.push(Role::User, text.clone());
+        self.messages[index].files = attachments.iter().map(|a| a.name.clone().into()).collect();
+        let id = self.messages[index].id;
+        self.streaming = true;
+        self.pending_reply = None;
+        self.progress = Some(if attachments.is_empty() {
+            "Sending…".into()
+        } else {
+            "Uploading attachments…".into()
+        });
+        cx.notify();
+
+        if attachments.is_empty() {
+            self.send(id, text, Vec::new());
+            return;
+        }
+        // Read and encode files off the UI thread, then hand them to the page.
+        let load = cx.background_executor().spawn(async move {
+            attachments
+                .iter()
+                .map(PendingAttachment::load)
+                .collect::<anyhow::Result<Vec<_>>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let loaded = load.await;
+            this.update(cx, |this, cx| match loaded {
+                Ok(files) => this.send(id, text, files),
+                Err(error) => {
+                    this.streaming = false;
+                    this.progress = None;
+                    this.push(Role::Notice, format!("Couldn't read attachment: {error:#}"));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn send(&mut self, id: u64, text: String, files: Vec<Attachment>) {
+        self.page.send_message(id, &text, &files, false);
+        self.last_send = Some(LastSend {
+            id,
+            text,
+            files,
+            retried: false,
+            got_text: false,
+        });
+    }
+
+    /// A send failed before Copilot answered. That is usually an expired web
+    /// session, so reload the page (copilot.com signs in again by itself) and
+    /// send once more; only report the failure if that doesn't help.
+    fn fail_or_retry(&mut self, reason: String, cx: &mut Context<Self>) {
+        let retry = self
+            .last_send
+            .as_ref()
+            .is_some_and(|last| !last.retried && !last.got_text);
+        if !retry {
+            self.streaming = false;
+            self.pending_reply = None;
+            self.progress = None;
+            self.retry_pending = false;
+            self.push(Role::Notice, reason);
+            return;
+        }
+        log::info!("send failed ({reason}); refreshing the session and retrying");
+        if let Some(last) = &mut self.last_send {
+            last.retried = true;
+        }
+        self.retry_pending = true;
+        self.connection = Connection::Starting;
+        self.progress = Some("Refreshing the Copilot session…".into());
+        match &self.active_conversation {
+            Some(id) => self
+                .page
+                .navigate(&format!("{COPILOT_URL}chat/conversation/{id}")),
+            None => self.page.reload(),
+        }
+        let timer = cx.background_executor().timer(RETRY_TIMEOUT);
+        self._retry_timeout = Some(cx.spawn(async move |this, cx| {
+            timer.await;
+            this.update(cx, |this, cx| {
+                if this.retry_pending {
+                    this.retry_pending = false;
+                    this.streaming = false;
+                    this.progress = None;
+                    this.push(
+                        Role::Notice,
+                        "Couldn't refresh the Copilot session. Use \"Show web page\" to sign in.",
+                    );
+                    cx.notify();
+                }
+            })
+            .ok();
+        }));
+    }
+
+    fn resend_after_refresh(&mut self) {
+        self.retry_pending = false;
+        self._retry_timeout = None;
+        if let Some(last) = &self.last_send {
+            self.progress = Some("Sending…".into());
+            self.assembler = TurnAssembler::new();
+            self.page.send_message(last.id, &last.text, &last.files, false);
+        }
+    }
+
+    // ---- Attachments -----------------------------------------------------------
+
+    fn pick_attachments(&mut self, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = paths.await {
+                this.update(cx, |this, cx| this.add_attachments(paths, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    fn add_attachments(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        for path in paths {
+            if self.attachments.iter().any(|a| a.path == path) {
+                continue;
+            }
+            match PendingAttachment::from_path(path) {
+                Ok(attachment) => self.attachments.push(attachment),
+                Err(error) => {
+                    self.push(Role::Notice, format!("Can't attach: {error:#}"));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    // ---- Conversations ---------------------------------------------------------
+
+    fn reset_transcript(&mut self) {
+        self.messages.clear();
+        self.streaming = false;
+        self.pending_reply = None;
+        self.progress = None;
+        self.retry_pending = false;
+        self.last_send = None;
+        self.assembler = TurnAssembler::new();
+    }
+
+    fn new_chat(&mut self, cx: &mut Context<Self>) {
+        self.reset_transcript();
+        self.active_conversation = None;
+        self.opening = None;
+        self.page.new_chat();
+        cx.notify();
+    }
+
+    fn open_conversation(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.streaming || self.active_conversation.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        self.reset_transcript();
+        self.progress = Some("Loading conversation…".into());
+        self.active_conversation = Some(id.clone());
+        self.opening = Some(id.clone());
+        self.page.open_conversation(&id);
+        cx.notify();
+    }
+
+    /// Ask for the history now and again shortly after, since Copilot names new
+    /// chats a moment after the first reply.
+    fn schedule_history_refresh(&mut self, cx: &mut Context<Self>) {
+        self.page.refresh_history();
+        let page = self.page.clone();
+        let timer = cx.background_executor().timer(Duration::from_secs(4));
+        self._history_refresh = Some(cx.spawn(async move |_, _| {
+            timer.await;
+            page.refresh_history();
+        }));
+    }
+
+    fn info(&self, id: &str) -> Option<ConversationInfo> {
+        self.history.iter().find(|c| c.id == id).map(|c| ConversationInfo {
+            id: c.id.clone(),
+            title: c.title.clone(),
+            updated_ms: c.updated,
+        })
+    }
+
+    fn request_rename(
+        &mut self,
+        id: String,
+        title: String,
+        reply: Option<Reply<ConversationInfo>>,
+    ) {
+        let request = self.next_nav;
+        self.next_nav += 1;
+        self.page.rename_conversation(request, &id, &title);
+        // Show the new name straight away; a failure puts the old one back.
+        if let Some(chat) = self.history.iter_mut().find(|c| c.id == id) {
+            chat.title = title.clone();
+        }
+        self.pending_nav
+            .insert(request, NavPending::Rename { id, title, reply });
+    }
+
+    fn request_delete(&mut self, id: String, reply: Option<Reply<()>>) {
+        let request = self.next_nav;
+        self.next_nav += 1;
+        self.page.delete_conversation(request, &id);
+        self.pending_nav.insert(request, NavPending::Delete { id, reply });
+    }
+
+    fn on_nav_result(
+        &mut self,
+        request: u64,
+        ok: bool,
+        error: Option<String>,
+        title: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.pending_nav.remove(&request) else {
+            return;
+        };
+        let error = error.unwrap_or_else(|| "Copilot refused".into());
+        match pending {
+            NavPending::Rename {
+                id,
+                title: wanted,
+                reply,
+            } => {
+                if ok {
+                    let title = title.unwrap_or(wanted);
+                    if let Some(chat) = self.history.iter_mut().find(|c| c.id == id) {
+                        chat.title = title.clone();
+                    }
+                    if let Some(reply) = reply {
+                        let info = self.info(&id).unwrap_or(ConversationInfo {
+                            id,
+                            title,
+                            updated_ms: now_millis(),
+                        });
+                        let _ = reply.send(Ok(info));
+                    }
+                } else {
+                    log::warn!("rename failed: {error}");
+                    match reply {
+                        Some(reply) => {
+                            let _ = reply.send(Err(ApiError::new(502, error)));
+                        }
+                        None => {
+                            self.push(Role::Notice, format!("Couldn't rename: {error}"));
+                        }
+                    }
+                }
+            }
+            NavPending::Delete { id, reply } => {
+                if ok {
+                    self.history.retain(|c| c.id != id);
+                    if self.active_conversation.as_deref() == Some(id.as_str()) {
+                        self.new_chat(cx);
+                    }
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(()));
+                    }
+                } else {
+                    log::warn!("delete failed: {error}");
+                    match reply {
+                        Some(reply) => {
+                            let _ = reply.send(Err(ApiError::new(502, error)));
+                        }
+                        None => {
+                            self.push(Role::Notice, format!("Couldn't delete: {error}"));
+                        }
+                    }
+                }
+            }
+        }
+        self.schedule_history_refresh(cx);
+    }
+
+    // ---- Sidebar editing -------------------------------------------------------
+
+    fn start_rename(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self
+            .history
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| c.title.clone())
+            .unwrap_or_default();
+        let state = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(title)
+                .placeholder("Name (Enter to save, Esc to cancel)")
+        });
+        state.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.select_all(window, cx);
+        });
+        self._rename_subscription = Some(cx.subscribe_in(
+            &state,
+            window,
+            |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::PressEnter { .. } => this.commit_rename(cx),
+                InputEvent::Blur => this.cancel_rename(cx),
+                _ => {}
+            },
+        ));
+        self.confirm_delete = None;
+        self.renaming = Some((id, state));
+        cx.notify();
+    }
+
+    fn commit_rename(&mut self, cx: &mut Context<Self>) {
+        let Some((id, state)) = self.renaming.take() else {
+            return;
+        };
+        self._rename_subscription = None;
+        let title = state.read(cx).value().trim().to_string();
+        let unchanged = self.history.iter().any(|c| c.id == id && c.title == title);
+        if !title.is_empty() && !unchanged {
+            self.request_rename(id, title, None);
+        }
+        cx.notify();
+    }
+
+    fn cancel_rename(&mut self, cx: &mut Context<Self>) {
+        self.renaming = None;
+        self._rename_subscription = None;
+        cx.notify();
+    }
+
+    // ---- Requests from the API -------------------------------------------------
+
+    fn on_main_op(&mut self, op: MainOp, cx: &mut Context<Self>) {
+        match op {
+            MainOp::RefreshHistory => self.schedule_history_refresh(cx),
+            MainOp::Status(status) => self.api_tabs_status = status.into(),
+            MainOp::Tabs(tabs) => self.api_tabs = tabs,
+            MainOp::Conversation(op) => match op {
+                ConversationOp::List { reply } => {
+                    let result = if self.history.is_empty() && self.connection != Connection::Ready
+                    {
+                        Err(ApiError::unavailable(
+                            "Copilot isn't signed in yet; open the app and sign in",
+                        ))
+                    } else {
+                        Ok(self
+                            .history
+                            .iter()
+                            .map(|c| ConversationInfo {
+                                id: c.id.clone(),
+                                title: c.title.clone(),
+                                updated_ms: c.updated,
+                            })
+                            .collect())
+                    };
+                    let _ = reply.send(result);
+                }
+                ConversationOp::Rename { id, title, reply } => {
+                    if self.info(&id).is_none() {
+                        let _ = reply.send(Err(ApiError::not_found(&id)));
+                    } else {
+                        self.request_rename(id, title, Some(reply));
+                    }
+                }
+                ConversationOp::Delete { id, reply } => {
+                    if self.info(&id).is_none() {
+                        let _ = reply.send(Err(ApiError::not_found(&id)));
+                    } else {
+                        self.request_delete(id, Some(reply));
+                    }
+                }
+                ConversationOp::Get { reply, .. } => {
+                    // Reading is done in an API tab; never routed here.
+                    let _ = reply.send(Err(ApiError::new(500, "misrouted request")));
+                }
+            },
+        }
+        cx.notify();
+    }
+
+    // ---- Page events -----------------------------------------------------------
+
+    fn on_page_event(&mut self, event: PageEvent, cx: &mut Context<Self>) {
+        log::debug!("page event: {event:?}");
+        match event {
+            PageEvent::BridgeLoaded { url } => log::info!("bridge loaded at {url}"),
+            PageEvent::Ready { ready } => {
+                if ready {
+                    self.connection = Connection::Ready;
+                    // Signed in: tuck the page away again unless a check is showing.
+                    if self.page_visible && !self.challenge {
+                        self.set_page_visible(false);
+                    }
+                    if self.retry_pending {
+                        self.resend_after_refresh();
+                    }
+                } else if self.connection == Connection::Ready {
+                    self.connection = Connection::Starting;
+                    if self.streaming && !self.retry_pending && self.pending_reply.is_none() {
+                        self.fail_or_retry("Copilot's page lost its session".into(), cx);
+                    }
+                }
+            }
+            PageEvent::SignedOut { signed_out: true } => {
+                self.connection = Connection::SignInNeeded;
+            }
+            PageEvent::AuthRequired { .. } => {
+                // Silent sign-in didn't complete: the user has to act.
+                self.connection = Connection::SignInNeeded;
+                if !self.page_visible {
+                    self.set_page_visible(true);
+                }
+            }
+            PageEvent::SignedOut { signed_out: false } => {}
+            PageEvent::Challenge { visible } => {
+                self.challenge = visible;
+                if visible {
+                    self.progress = Some("Copilot wants you to verify you're human…".into());
+                    self.set_page_visible(true);
+                } else if self.connection == Connection::Ready {
+                    self.set_page_visible(false);
+                    if self.streaming {
+                        self.progress = Some("Waiting for Copilot…".into());
+                    }
+                }
+            }
+            PageEvent::HubOpen { conversation_id } => {
+                log::info!("chat hub connected (conversation {conversation_id:?})");
+            }
+            PageEvent::HubClosed { code } => log::info!("chat hub closed ({code:?})"),
+            PageEvent::Conversation { conversation_id } => {
+                // A new chat got its id: highlight it in the sidebar.
+                if self.streaming && self.opening.is_none() && conversation_id.is_some() {
+                    self.active_conversation = conversation_id;
+                }
+            }
+            PageEvent::Frame { data } => {
+                if std::env::var_os("COPILOT_DUMP_FRAMES").is_some() {
+                    log::info!("frame: {data:.2000}");
+                }
+                for chat_event in self.assembler.feed(&data) {
+                    self.on_chat_event(chat_event, cx);
+                }
+            }
+            PageEvent::SendResult { ok, error, .. } => {
+                if ok {
+                    self.progress = Some("Waiting for Copilot…".into());
+                } else if self.streaming {
+                    self.fail_or_retry(format!("Couldn't send: {}", error.unwrap_or_default()), cx);
+                }
+            }
+            PageEvent::History { chats, partial } => {
+                if partial {
+                    log::info!("history: {} updated conversations", chats.len());
+                    merge_history(&mut self.history, chats);
+                } else {
+                    log::info!("history: {} conversations", chats.len());
+                    self.history = chats;
+                }
+            }
+            PageEvent::Transcript {
+                conversation_id,
+                turns,
+            } => {
+                if self.opening.as_deref() == Some(conversation_id.as_str()) {
+                    self.opening = None;
+                    self.reset_transcript();
+                    for turn in turns {
+                        let role = if turn.role == "user" {
+                            Role::User
+                        } else {
+                            Role::Assistant
+                        };
+                        self.push(role, turn.text);
+                    }
+                    if self.messages.is_empty() {
+                        self.push(Role::Notice, "This conversation has no messages to show.");
+                    }
+                }
+            }
+            PageEvent::NavResult {
+                id,
+                ok,
+                error,
+                title,
+            } => self.on_nav_result(id, ok, error, title, cx),
+            PageEvent::Log { message } => log::info!("bridge: {message}"),
+            PageEvent::WindowHidden => self.page_visible = false,
+            PageEvent::Fatal { error } => {
+                self.push(Role::Notice, format!("Web session failed: {error}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_chat_event(&mut self, event: ChatEvent, cx: &mut Context<Self>) {
+        // Frames for turns we didn't start (e.g. history replay) are ignored.
+        if !self.streaming {
+            return;
+        }
+        match event {
+            ChatEvent::BotText { text, .. } => {
+                if let Some(last) = &mut self.last_send {
+                    last.got_text = true;
+                }
+                self.progress = None;
+                match self.pending_reply {
+                    Some(index) => self.messages[index].text = text.into(),
+                    None => self.pending_reply = Some(self.push(Role::Assistant, text)),
+                }
+                self.scroll.scroll_to_bottom();
+            }
+            ChatEvent::Progress { text } => self.progress = Some(text.into()),
+            ChatEvent::TurnCompleted { error } => {
+                if let Some(error) = error {
+                    if self.pending_reply.is_none() {
+                        self.fail_or_retry(format!("Copilot reported: {error}"), cx);
+                        return;
+                    }
+                    self.push(Role::Notice, format!("Copilot reported: {error}"));
+                }
+                self.streaming = false;
+                self.pending_reply = None;
+                self.progress = None;
+                self.schedule_history_refresh(cx);
+            }
+        }
+    }
+
+    // ---- Rendering -------------------------------------------------------------
+
+    fn render_history_row(
+        &self,
+        index: usize,
+        chat: &HistoryItem,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = cx.theme().clone();
+        let id = chat.id.clone();
+        let active = self.active_conversation.as_deref() == Some(chat.id.as_str());
+
+        if let Some((renaming, state)) = &self.renaming {
+            if *renaming == chat.id {
+                return div()
+                    .id(("chat", index))
+                    .py_1()
+                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                        if event.keystroke.key == "escape" {
+                            this.cancel_rename(cx);
+                        }
+                    }))
+                    .child(Input::new(state).small())
+                    .into_any_element();
+            }
+        }
+
+        if self.confirm_delete.as_deref() == Some(chat.id.as_str()) {
+            let delete_id = id.clone();
+            return v_flex()
+                .id(("chat", index))
+                .gap_1()
+                .p_2()
+                .rounded_md()
+                .bg(theme.muted)
+                .text_sm()
+                .child(div().truncate().child(format!("Delete \u{201c}{}\u{201d}?", chat.title)))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new(("confirm-delete", index))
+                                .danger()
+                                .xsmall()
+                                .label("Delete")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.confirm_delete = None;
+                                    this.request_delete(delete_id.clone(), None);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new(("cancel-delete", index))
+                                .ghost()
+                                .xsmall()
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirm_delete = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .into_any_element();
+        }
+
+        let hovered = self.hovered_chat.as_deref() == Some(chat.id.as_str());
+        let (hover_id, open_id, rename_id, delete_id) =
+            (id.clone(), id.clone(), id.clone(), id.clone());
+        h_flex()
+            .id(("chat", index))
+            .gap_1()
+            .pl_2()
+            .pr_1()
+            .h(px(30.))
+            .items_center()
+            .rounded_md()
+            .text_sm()
+            .cursor_pointer()
+            .border_l_2()
+            .border_color(gpui::transparent_black())
+            .when(active, |this| {
+                this.bg(theme.list_active)
+                    .border_color(theme.list_active_border)
+            })
+            .when(!active, |this| this.hover(|style| style.bg(theme.muted)))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered {
+                    this.hovered_chat = Some(hover_id.clone());
+                } else if this.hovered_chat.as_deref() == Some(hover_id.as_str()) {
+                    this.hovered_chat = None;
+                }
+                cx.notify();
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_conversation(open_id.clone(), cx)
+            }))
+            .child(div().flex_1().min_w_0().truncate().child(chat.title.clone()))
+            .when(hovered, |this| {
+                this.child(
+                    Button::new(("rename", index))
+                        .ghost()
+                        .xsmall()
+                        .label("Rename")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.start_rename(rename_id.clone(), window, cx);
+                        })),
+                )
+                .child(
+                    Button::new(("delete", index))
+                        .ghost()
+                        .xsmall()
+                        .label("Delete")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.renaming = None;
+                            this.confirm_delete = Some(delete_id.clone());
+                            cx.notify();
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let (status, color) = match (self.connection, self.challenge) {
+            (_, true) => ("Verification needed", theme.warning),
+            (Connection::Ready, _) => ("Connected", theme.success),
+            (Connection::SignInNeeded, _) => ("Signing in…", theme.warning),
+            (Connection::Starting, _) => ("Starting…", theme.muted_foreground),
+        };
+
+        let now = now_millis();
+        let mut last_group = "";
+        let mut rows = Vec::new();
+        for (index, chat) in self.history.iter().enumerate() {
+            let group = day_group(chat.updated, now);
+            if group != last_group {
+                last_group = group;
+                rows.push(
+                    div()
+                        .pt_3()
+                        .pb_1()
+                        .px_2()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(group)
+                        .into_any_element(),
+                );
+            }
+            rows.push(self.render_history_row(index, chat, cx));
+        }
+
+        let history = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .id("history")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.history_scroll)
+                    .child(v_flex().pr_2().children(rows).when(self.history.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .p_2()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child("Your conversations will appear here."),
+                        )
+                    })),
+            )
+            .vertical_scrollbar(&self.history_scroll);
+
+        let api_line: SharedString = if self.api_tabs_status.is_empty() {
+            self.api_status.clone()
+        } else {
+            format!("{}\n{}", self.api_status, self.api_tabs_status).into()
+        };
+
+        v_flex()
+            .w(px(260.))
+            .h_full()
+            .p_3()
+            .gap_2()
+            .bg(theme.sidebar)
+            .text_color(theme.sidebar_foreground)
+            .border_r_1()
+            .border_color(theme.sidebar_border)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().size(px(10.)).rounded_full().bg(theme.primary))
+                    .child(div().text_lg().font_weight(gpui::FontWeight::SEMIBOLD).child("Copilot")),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(div().size(px(8.)).rounded_full().bg(color))
+                    .child(status),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(api_line),
+            )
+            .children(self.api_tabs.iter().map(|tab| self.render_api_tab(tab, cx)))
+            .child(
+                Button::new("new-chat")
+                    .primary()
+                    .label("New chat")
+                    .on_click(cx.listener(|this, _, _, cx| this.new_chat(cx))),
+            )
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .pt_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.muted_foreground)
+                            .child("HISTORY"),
+                    )
+                    .child(
+                        Button::new("refresh-history")
+                            .ghost()
+                            .xsmall()
+                            .label("Refresh")
+                            .on_click(cx.listener(|this, _, _, _| this.page.refresh_history())),
+                    ),
+            )
+            .child(history)
+            .child(
+                Button::new("theme")
+                    .ghost()
+                    .label(format!("Theme: {}", crate::theme::current(cx)))
+                    .tooltip("Switch theme")
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        crate::theme::cycle(cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("toggle-page")
+                    .ghost()
+                    .label(if self.page_visible {
+                        "Hide web page"
+                    } else {
+                        "Show web page"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let visible = !this.page_visible;
+                        this.set_page_visible(visible);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("reload")
+                    .ghost()
+                    .label("Reload session")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.connection = Connection::Starting;
+                        this.page.reload();
+                        cx.notify();
+                    })),
+            )
+    }
+
+    /// One API tab in the sidebar: what it is doing, and a button to look at its page.
+    fn render_api_tab(&self, tab: &TabSummary, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme();
+        let name = match &tab.session {
+            Some(session) => format!("Tab {} · {session}", tab.key),
+            None => format!("Tab {}", tab.key),
+        };
+        let conversation = tab.conversation.as_ref().map(|id| {
+            self.history
+                .iter()
+                .find(|h| &h.id == id)
+                .map(|h| h.title.clone())
+                .unwrap_or_else(|| "new conversation".into())
+        });
+        let detail = match conversation {
+            Some(title) => format!("{} · {title}", tab.state),
+            None => tab.state.clone(),
+        };
+        let (key, shown) = (tab.key, tab.shown);
+        h_flex()
+            .gap_2()
+            .items_center()
+            .pl_2()
+            .border_l_2()
+            .border_color(if shown { theme.primary } else { theme.sidebar_border })
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().text_xs().truncate().child(name))
+                    .child(
+                        div()
+                            .text_xs()
+                            .truncate()
+                            .text_color(theme.muted_foreground)
+                            .child(detail),
+                    ),
+            )
+            .child(
+                Button::new(("api-tab", key))
+                    .ghost()
+                    .xsmall()
+                    .label(if shown { "Hide" } else { "Show" })
+                    .tooltip("Show this API tab's copilot.com page")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(control) = &this.api_control {
+                            let _ = control.send(Control::Show { key, shown: !shown });
+                        }
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_message(&self, message: &Message, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        match message.role {
+            Role::User => h_flex().w_full().justify_end().child(
+                v_flex()
+                    .max_w(px(560.))
+                    .gap_1()
+                    .items_end()
+                    .children(message.files.iter().map(|name| {
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("Attached: {name}"))
+                    }))
+                    .when(!message.text.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded_lg()
+                                .bg(theme.secondary)
+                                .text_color(theme.secondary_foreground)
+                                .border_r_2()
+                                .border_color(theme.primary)
+                                .child(message.text.clone()),
+                        )
+                    }),
+            ),
+            Role::Assistant => h_flex().w_full().child(
+                div().w_full().max_w(px(760.)).child(
+                    TextView::markdown(("msg", message.id as usize), message.text.clone())
+                        .selectable(true),
+                ),
+            ),
+            Role::Notice => h_flex().w_full().justify_center().child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(message.text.clone()),
+            ),
+        }
+    }
+
+    fn render_attachment_chips(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        h_flex()
+            .flex_wrap()
+            .gap_2()
+            .children(self.attachments.iter().enumerate().map(|(index, attachment)| {
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .pl_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.muted)
+                    .text_xs()
+                    .child(format!("{} ({})", attachment.name, human_size(attachment.size)))
+                    .child(
+                        Button::new(("remove-attachment", index))
+                            .ghost()
+                            .xsmall()
+                            .label("×")
+                            .tooltip("Remove")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if index < this.attachments.len() {
+                                    this.attachments.remove(index);
+                                }
+                                cx.notify();
+                            })),
+                    )
+            }))
+    }
+}
+
+impl Render for ChatView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let messages: Vec<_> = self
+            .messages
+            .iter()
+            .map(|message| self.render_message(message, cx).into_any_element())
+            .collect();
+
+        let transcript = div()
+            .id("transcript")
+            .size_full()
+            // Both axes: text wraps to the window, but anything wider than it
+            // (long code lines, big tables) scrolls sideways instead of being cut off.
+            .overflow_scroll()
+            .track_scroll(&self.scroll)
+            .child(
+                v_flex()
+                    .w_full()
+                    .p_6()
+                    // Leave room so the vertical scrollbar never covers text.
+                    .pr_8()
+                    .gap_4()
+                    .when(messages.is_empty() && self.progress.is_none(), |this| {
+                        this.size_full().items_center().justify_center().child(
+                            div()
+                                .text_2xl()
+                                .text_color(theme.muted_foreground)
+                                .child("Hi, what can I help you with?"),
+                        )
+                    })
+                    .children(messages)
+                    .when_some(self.progress.clone(), |this, progress| {
+                        this.child(
+                            div()
+                                .text_sm()
+                                .italic()
+                                .text_color(theme.muted_foreground)
+                                .child(progress),
+                        )
+                    }),
+            );
+        let transcript = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(transcript)
+            .scrollbar(&self.scroll, ScrollbarAxis::Both);
+
+        let composer = v_flex()
+            .p_4()
+            .gap_2()
+            .border_t_1()
+            .border_color(theme.border)
+            .when(!self.attachments.is_empty(), |this| {
+                this.child(self.render_attachment_chips(cx))
+            })
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_end()
+                    .child(
+                        Button::new("attach")
+                            .ghost()
+                            .label("Attach")
+                            .tooltip("Attach files (or drop them on the window)")
+                            .disabled(self.streaming)
+                            .on_click(cx.listener(|this, _, _, cx| this.pick_attachments(cx))),
+                    )
+                    .child(div().flex_1().min_w_0().child(Textarea::new(&self.composer)))
+                    .child(
+                        Button::new("send")
+                            .primary()
+                            .label("Send")
+                            .loading(self.streaming)
+                            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+                    ),
+            );
+
+        h_flex()
+            .id("chat-root")
+            .size_full()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                style.bg(theme.drop_target)
+            })
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.add_attachments(paths.paths().to_vec(), cx)
+            }))
+            .child(self.render_sidebar(cx))
+            // min_w_0 stops wide content from stretching the column past the window,
+            // which used to push the transcript's scrollbar off-screen.
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .child(transcript)
+                    .child(composer),
+            )
+    }
+}
+
+fn now_millis() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as f64)
+        .unwrap_or(0.0)
+}
+
+/// Bucket a timestamp for the history list headings.
+fn day_group(updated_ms: f64, now_ms: f64) -> &'static str {
+    const DAY: f64 = 86_400_000.0;
+    let age_days = ((now_ms - updated_ms) / DAY).floor();
+    match age_days {
+        d if d < 1.0 => "Today",
+        d if d < 2.0 => "Yesterday",
+        d if d < 7.0 => "Previous 7 days",
+        d if d < 30.0 => "Previous 30 days",
+        _ => "Older",
+    }
+}
+
+/// Fold a filtered refresh into the full list: update or add each conversation,
+/// keeping the newest first.
+fn merge_history(history: &mut Vec<HistoryItem>, updates: Vec<HistoryItem>) {
+    for item in updates {
+        match history.iter_mut().find(|h| h.id == item.id) {
+            Some(existing) => *existing = item,
+            None => history.push(item),
+        }
+    }
+    history.sort_by(|a, b| b.updated.total_cmp(&a.updated));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{day_group, merge_history};
+    use webview::HistoryItem;
+
+    fn item(id: &str, title: &str, updated: f64) -> HistoryItem {
+        HistoryItem { id: id.into(), title: title.into(), updated }
+    }
+
+    #[test]
+    fn partial_history_merges() {
+        let mut history = vec![item("a", "A", 3.0), item("b", "B", 2.0), item("c", "C", 1.0)];
+        merge_history(&mut history, vec![item("c", "C renamed", 4.0), item("d", "D", 0.5)]);
+        let ids: Vec<_> = history.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids, ["c", "a", "b", "d"]);
+        assert_eq!(history[0].title, "C renamed");
+    }
+
+    #[test]
+    fn groups_by_age() {
+        let now = 1_000.0 * 86_400_000.0;
+        assert_eq!(day_group(now - 3_600_000.0, now), "Today");
+        assert_eq!(day_group(now - 1.5 * 86_400_000.0, now), "Yesterday");
+        assert_eq!(day_group(now - 5.0 * 86_400_000.0, now), "Previous 7 days");
+        assert_eq!(day_group(now - 20.0 * 86_400_000.0, now), "Previous 30 days");
+        assert_eq!(day_group(now - 90.0 * 86_400_000.0, now), "Older");
+    }
+}
