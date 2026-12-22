@@ -26,6 +26,9 @@ pub enum ApiCall {
 pub struct ApiJob {
     /// `chatcmpl-…` id used in the response.
     pub id: String,
+    /// The requested model name; it picks Copilot's response mode
+    /// (`copilot`, `copilot-quick`, `copilot-think-deeper`).
+    pub model: String,
     /// Caller-chosen session key (`X-Session-Id` header or `session_id` field).
     /// Requests with the same key share one Copilot tab.
     pub session: Option<String>,
@@ -43,6 +46,10 @@ pub struct ApiJob {
     pub latest: String,
     /// Images sent as `data:` URLs in the final user message.
     pub images: Vec<ImageInput>,
+    /// Documents sent as `file` / `input_file` parts in the final user message.
+    /// Office files, PDFs and text are pasted in as Markdown when they can't be
+    /// uploaded, and split across several messages when too long for one.
+    pub files: Vec<ImageInput>,
     /// Where the app reports progress for this job.
     pub events: flume::Sender<JobEvent>,
 }

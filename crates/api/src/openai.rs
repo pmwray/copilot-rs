@@ -39,6 +39,10 @@ pub enum MessageContent {
 pub enum ContentPart {
     Text { text: String },
     ImageUrl { image_url: ImageUrl },
+    /// OpenAI Chat Completions file input: `{"type":"file","file":{...}}`.
+    File { file: FileData },
+    /// Responses-API style: `{"type":"input_file","filename":…,"file_data":…}`.
+    InputFile(FileData),
     #[serde(other)]
     Unsupported,
 }
@@ -46,6 +50,18 @@ pub enum ContentPart {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ImageUrl {
     pub url: String,
+}
+
+/// A document sent inline: `file_data` is a `data:<mime>;base64,` URL or bare base64.
+#[derive(Debug, Clone, Deserialize)]
+pub struct FileData {
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub file_data: Option<String>,
+    /// Uploaded-file ids aren't supported (there is no /v1/files); kept to explain that.
+    #[serde(default)]
+    pub file_id: Option<String>,
 }
 
 impl ChatMessage {
@@ -86,6 +102,41 @@ impl ChatMessage {
             })
             .collect()
     }
+
+    /// Documents sent as `file` or `input_file` parts.
+    pub fn files(&self) -> Result<Vec<ImageInput>, String> {
+        let Some(MessageContent::Parts(parts)) = &self.content else {
+            return Ok(Vec::new());
+        };
+        let mut files = Vec::new();
+        for part in parts {
+            let (ContentPart::File { file } | ContentPart::InputFile(file)) = part else {
+                continue;
+            };
+            let index = files.len() + 1;
+            let Some(data) = file.file_data.as_deref().filter(|d| !d.trim().is_empty()) else {
+                return Err(if file.file_id.is_some() {
+                    "file parts must carry `file_data` (a data: URL or base64); `file_id` isn't supported".into()
+                } else {
+                    format!("file part {index} has no `file_data`")
+                });
+            };
+            let name = file
+                .filename
+                .clone()
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| format!("document-{index}"));
+            let (mime, data) = match parse_data_url(data) {
+                Some(parsed) => parsed,
+                None if data.starts_with("data:") => {
+                    return Err(format!("file part {index} has a data: URL that isn't base64"));
+                }
+                None => ("application/octet-stream".to_string(), data.trim().to_string()),
+            };
+            files.push(ImageInput { name, mime, data });
+        }
+        Ok(files)
+    }
 }
 
 fn parse_data_url(url: &str) -> Option<(String, String)> {
@@ -101,6 +152,7 @@ pub struct ParsedRequest {
     pub history: Vec<Turn>,
     pub latest: String,
     pub images: Vec<ImageInput>,
+    pub files: Vec<ImageInput>,
 }
 
 /// Split a message list into system text, earlier turns and the final user message.
@@ -113,7 +165,8 @@ pub fn parse_messages(messages: &[ChatMessage]) -> Result<ParsedRequest, String>
     }
     let latest = last.text();
     let images = last.images();
-    if latest.trim().is_empty() && images.is_empty() {
+    let files = last.files()?;
+    if latest.trim().is_empty() && images.is_empty() && files.is_empty() {
         return Err("the last user message is empty".into());
     }
 
@@ -141,6 +194,7 @@ pub fn parse_messages(messages: &[ChatMessage]) -> Result<ParsedRequest, String>
         history,
         latest,
         images,
+        files,
     })
 }
 
@@ -234,6 +288,34 @@ mod tests {
         assert_eq!(parsed.images[0].mime, "image/png");
         assert_eq!(parsed.images[0].name, "image-1.png");
         assert_eq!(parsed.images[0].data, "iVBORw0KGgo=");
+    }
+
+    #[test]
+    fn file_parts_become_documents() {
+        let parsed = parse_messages(&messages(
+            r#"[{"role":"user","content":[
+                {"type":"text","text":"Summarise these"},
+                {"type":"file","file":{"filename":"plan.docx","file_data":"data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,UEsDBA=="}},
+                {"type":"input_file","filename":"notes.md","file_data":"IyBOb3Rlcw=="}
+            ]}]"#,
+        ))
+        .unwrap();
+        assert_eq!(parsed.files.len(), 2);
+        assert_eq!(parsed.files[0].name, "plan.docx");
+        assert!(parsed.files[0].mime.contains("wordprocessingml"));
+        assert_eq!(parsed.files[0].data, "UEsDBA==");
+        assert_eq!(parsed.files[1].name, "notes.md");
+        assert_eq!(parsed.files[1].mime, "application/octet-stream");
+        assert_eq!(parsed.files[1].data, "IyBOb3Rlcw==");
+        // A document alone is enough for a request.
+        let only = parse_messages(&messages(
+            r#"[{"role":"user","content":[{"type":"input_file","filename":"a.txt","file_data":"aGk="}]}]"#,
+        ));
+        assert!(only.is_ok());
+        let by_id = parse_messages(&messages(
+            r#"[{"role":"user","content":[{"type":"file","file":{"file_id":"file-123"}}]}]"#,
+        ));
+        assert!(by_id.err().unwrap().contains("file_id"));
     }
 
     #[test]

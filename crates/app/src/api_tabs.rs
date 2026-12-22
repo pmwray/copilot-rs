@@ -153,6 +153,17 @@ struct Streaming {
     order: Vec<String>,
     since: Instant,
     last_text: Option<Instant>,
+    /// The page request id, the prompt and files as sent (kept for splitting).
+    request: u64,
+    prompt: String,
+    attachments: Vec<webview::Attachment>,
+    /// Documents too long for one message go in parts; these are still to send.
+    /// While any are left, Copilot's replies are only acknowledgements and are
+    /// not passed on.
+    parts: std::collections::VecDeque<String>,
+    parts_total: usize,
+    /// Files that aren't text (images) go with the last part.
+    last_part_files: Vec<webview::Attachment>,
 }
 
 impl Streaming {
@@ -639,6 +650,9 @@ impl Manager {
                     on_chat_event(tab, chat_event, &main);
                 }
             }
+            PageEvent::SendResult { too_long: Some(true), limit, .. } => {
+                start_parts(tab, limit.unwrap_or(128_000));
+            }
             PageEvent::SendResult { ok: false, error, .. } => {
                 if matches!(tab.state, State::Streaming(_)) {
                     fail_or_retry(tab, &error.unwrap_or_else(|| "Couldn't send".into()));
@@ -674,7 +688,7 @@ impl Manager {
                                             } else {
                                                 Role::Assistant
                                             },
-                                            text: t.text,
+                                            text: webview::strip_image_markers(&t.text),
                                         })
                                         .collect(),
                                 })
@@ -833,7 +847,7 @@ fn start_next(tab: &mut ApiTab, next_request: &mut u64) {
             } else {
                 compose_prompt(job.system.as_deref(), &job.history, &job.latest)
             };
-            let images: Vec<webview::Attachment> = job
+            let mut attachments: Vec<webview::Attachment> = job
                 .images
                 .iter()
                 .map(|image| webview::Attachment {
@@ -843,6 +857,26 @@ fn start_next(tab: &mut ApiTab, next_request: &mut u64) {
                     text: None,
                 })
                 .collect();
+            for file in &job.files {
+                match crate::attachments::from_api(&file.name, &file.mime, &file.data) {
+                    Ok(attachment) => {
+                        log::info!(
+                            "API request {}: document {} ({})",
+                            job.id,
+                            attachment.name,
+                            match &attachment.text {
+                                Some(text) => format!("{} characters as text", text.len()),
+                                None => "upload only".to_string(),
+                            }
+                        );
+                        attachments.push(attachment);
+                    }
+                    Err(error) => {
+                        let _ = job.events.send(JobEvent::Error(format!("{error:#}")));
+                        return;
+                    }
+                }
+            }
             if !continues {
                 tab.set_aside();
                 tab.conversation = None;
@@ -852,7 +886,19 @@ fn start_next(tab: &mut ApiTab, next_request: &mut u64) {
             let request = *next_request;
             *next_request += 1;
             tab.assembler = TurnAssembler::new();
-            tab.tab.send_message(request, &prompt, &images, !continues, false);
+            let mode = webview::Mode::from_name(&job.model);
+            log::info!("API request {} uses {} ({})", job.id, mode.label(), job.model);
+            tab.tab.send_message(
+                request,
+                &prompt,
+                &attachments,
+                &webview::SendOptions {
+                    new_chat: !continues,
+                    files_as_text: false,
+                    mode: Some(mode),
+                    split_if_too_long: true,
+                },
+            );
             tab.state = State::Streaming(Box::new(Streaming {
                 job,
                 retried,
@@ -861,6 +907,12 @@ fn start_next(tab: &mut ApiTab, next_request: &mut u64) {
                 order: Vec::new(),
                 since: Instant::now(),
                 last_text: None,
+                request,
+                prompt,
+                attachments,
+                parts: Default::default(),
+                parts_total: 0,
+                last_part_files: Vec::new(),
             }));
         }
     }
@@ -870,6 +922,18 @@ fn on_chat_event(tab: &mut ApiTab, event: ChatEvent, main: &flume::Sender<MainOp
     let State::Streaming(s) = &mut tab.state else {
         return;
     };
+    // Replies to all but the last part only acknowledge it: don't pass them on.
+    if !s.parts.is_empty() {
+        match event {
+            ChatEvent::BotText { .. } => s.last_text = Some(Instant::now()),
+            ChatEvent::TurnCompleted { error: Some(error) } => {
+                finish(tab, Some(format!("Copilot stopped while taking the document in parts: {error}")), main)
+            }
+            ChatEvent::TurnCompleted { error: None } => send_next_part(tab),
+            _ => {}
+        }
+        return;
+    }
     match event {
         ChatEvent::BotText { message_id, text } => {
             if !s.sent.contains_key(&message_id) {
@@ -889,12 +953,60 @@ fn on_chat_event(tab: &mut ApiTab, event: ChatEvent, main: &flume::Sender<MainOp
                 }
             }
         }
-        ChatEvent::Progress { .. } | ChatEvent::Turns { .. } => {}
+        ChatEvent::Progress { .. } | ChatEvent::Turns { .. } | ChatEvent::Suggestions(_) => {}
         ChatEvent::TurnCompleted { error } => match error {
             Some(error) if s.last_text.is_none() => fail_or_retry(tab, &error),
             error => finish(tab, error, main),
         },
     }
+}
+
+/// The page found the documents too long for one message: split them and send
+/// the parts one after another.
+fn start_parts(tab: &mut ApiTab, limit: usize) {
+    let State::Streaming(s) = &mut tab.state else {
+        return;
+    };
+    let docs: Vec<(String, String)> = s
+        .attachments
+        .iter()
+        .filter_map(|a| a.text.as_ref().map(|text| (a.name.clone(), text.clone())))
+        .collect();
+    s.last_part_files = s.attachments.iter().filter(|a| a.text.is_none()).cloned().collect();
+    let parts = crate::documents::split_into_parts(&s.prompt, &docs, limit);
+    log::info!(
+        "API request {}: documents too long for one message; sending them in {} parts",
+        s.job.id,
+        parts.len()
+    );
+    s.parts_total = parts.len();
+    s.parts = parts.into();
+    send_next_part(tab);
+}
+
+fn send_next_part(tab: &mut ApiTab) {
+    let State::Streaming(s) = &mut tab.state else {
+        return;
+    };
+    let Some(part) = s.parts.pop_front() else {
+        return;
+    };
+    let number = s.parts_total - s.parts.len();
+    let files = if s.parts.is_empty() { std::mem::take(&mut s.last_part_files) } else { Vec::new() };
+    log::info!("API request {}: part {number} of {} ({} characters)", s.job.id, s.parts_total, part.len());
+    tab.assembler = TurnAssembler::new();
+    s.since = Instant::now();
+    tab.tab.send_message(
+        s.request,
+        &part,
+        &files,
+        &webview::SendOptions {
+            new_chat: number == 1 && !s.continued,
+            files_as_text: false,
+            mode: Some(webview::Mode::from_name(&s.job.model)),
+            split_if_too_long: false,
+        },
+    );
 }
 
 /// The page lost its session mid-request.

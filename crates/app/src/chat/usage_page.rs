@@ -79,9 +79,13 @@ impl ChatView {
             .border_color(theme.border)
             .text_xs()
             .text_color(theme.muted_foreground)
+            .overflow_hidden()
             .child(
                 div()
                     .id("status-usage")
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
                     .cursor_pointer()
                     .hover(|style| style.text_color(theme.foreground))
                     .child(usage_items)
@@ -89,6 +93,8 @@ impl ChatView {
             )
             .child(
                 h_flex()
+                    .flex_none()
+                    .whitespace_nowrap()
                     .gap_2()
                     .items_center()
                     .when_some(self.turns_line(), |this, line| this.child(line).child(sep()))

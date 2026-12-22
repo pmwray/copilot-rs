@@ -39,6 +39,26 @@ A native Microsoft Copilot (consumer, copilot.com) desktop client written in Rus
 * **Attachments**: pick files with **Attach** or drop them on the window. They are
   handed to the page's own upload control (`#upload-file-button`), so Copilot uploads
   them exactly as the website would. Free accounts have a daily file allowance.
+* **Response mode**: the picker beside Attach chooses Copilot's mode: **Auto** (decides
+  how long to think), **Quick Response** or **Think Deeper**. The choice is saved, and the
+  page's own picker (`gptSubMenuModelTrigger-Magic` / `-Chat` / `-Reasoning`) is set to
+  it before each message. If a mode isn't available, the message goes with the page's
+  current mode and a note says so.
+* **Stop**: while Copilot answers, Send becomes **Stop** (or press Esc). It presses the
+  page's "Stop generating" button, and the partial reply stays in the transcript.
+* **Pictures in replies**: pictures Copilot creates, and ones its code draws, show in
+  the reply where the page has them (small pixel art at 2×). Click one to open it in
+  your picture viewer. Opening a long conversation loads all of its earlier turns.
+* **Copy, Try again, Edit**: under each message. Copy takes a reply as Markdown. Try
+  again presses Copilot's own Try Again on the last reply (it uses a message), and the
+  new answer replaces the old. Edit puts one of your messages back in the box to
+  change and send again (Copilot's page can't edit a sent message in place).
+* **Suggested follow-ups**: the follow-ups Copilot suggests after a reply show as
+  buttons under it; click one to send it.
+* **Long documents in parts**: when pasted documents don't fit in one message, they go
+  in several, cut at line breaks so table rows and bullets stay whole. Each part but
+  the last asks Copilot only to confirm it ("Received part 1 of 3"); the last carries
+  your question. Pictures and other files that can't be pasted go with the last part.
 * **Documents as text**: when Copilot's upload is unavailable (the control is missing
   or disabled), or when **Settings → Paste documents into the message as text** is on,
   documents are pasted into the message as Markdown instead, between
@@ -100,7 +120,8 @@ OpenAI client. It listens on loopback only.
 
 | Endpoint | Notes |
 | --- | --- |
-| `GET /v1/models` | Lists one model, `copilot` |
+| `GET /v1/models` | Lists `copilot` (Auto), `copilot-quick` and `copilot-think-deeper`; the `model` you send picks Copilot's response mode (anything else is Auto) |
+| `GET /v1/usage` | Copilot's usage allowances (see below) |
 | `POST /v1/chat/completions` | `stream: true` (SSE chunks) or a single JSON response |
 | `GET /v1/conversations` | The sidebar's conversations: `id`, `title`, `updated_at` (Unix seconds) |
 | `GET /v1/conversations/{id}` | A conversation's `messages` (`role`, `content`) |
@@ -152,7 +173,14 @@ How requests map onto Copilot:
   signs in again silently) and the request is retried once. The window's own sends do
   the same.
 * `image_url` parts given as `data:` URLs are uploaded as attachments; remote image
-  URLs are ignored. Tools/function calling, `temperature`, `max_tokens` and similar
+  URLs are ignored.
+* Documents go in `file` parts, as in OpenAI's API:
+  `{"type":"file","file":{"filename":"plan.docx","file_data":"data:<mime>;base64,…"}}`
+  (Responses-style `{"type":"input_file","filename":…,"file_data":…}` works too, and
+  `file_data` may be bare base64). Word, Excel, PowerPoint, PDF and text files are
+  uploaded when Copilot takes uploads and pasted in as Markdown when it doesn't; too
+  long for one message, they go in parts and only the final answer is returned.
+  `file_id` isn't supported (there is no `/v1/files`). Tools/function calling, `temperature`, `max_tokens` and similar
   parameters are accepted but ignored: Copilot doesn't support them. Token usage is
   reported as 0.
 * If Copilot shows a "verify you are human" check, that tab's window pops up and the
@@ -248,5 +276,5 @@ The copilot.com page windows use the same icon.
 
 Early prototype: streaming replies, markdown, new chat, conversation history,
 attachments, rename/delete, themes, local OpenAI-compatible API with per-session tabs.
-Not yet: model picker, citations, image output.
+Not yet: citations, pictures in API replies, Deep Research.
 Unofficial — not affiliated with Microsoft.

@@ -65,9 +65,27 @@ pub enum PageEvent {
         error: Option<String>,
         /// Characters actually sent, documents pasted as text included.
         chars: Option<usize>,
+        /// Nothing was sent: the documents don't fit in one message (asked for
+        /// with [`SendOptions::split_if_too_long`]). `limit` is the composer's.
+        #[serde(rename = "tooLong")]
+        too_long: Option<bool>,
+        limit: Option<usize>,
     },
+    /// Pictures found in the latest reply (after [`Tab::watch_reply_images`]).
+    ReplyImages { images: Vec<ImageRef> },
+    /// Answer to [`Tab::load_image`]: base64 bytes, or why not.
+    ImageData {
+        src: String,
+        mime: Option<String>,
+        data: Option<String>,
+        error: Option<String>,
+    },
+    /// Outcome of [`Tab::regenerate`].
+    RegenerateResult { ok: bool, error: Option<String> },
     /// Copilot's `UsageStatus` reply: allowances, what is left, when they reset.
     Usage { data: serde_json::Value },
+    /// Outcome of [`Tab::stop_generating`].
+    Stopped { ok: bool, error: Option<String> },
     /// The user's saved conversations, newest first, from the page's nav pane.
     History {
         chats: Vec<HistoryItem>,
@@ -113,6 +131,59 @@ pub struct Turn {
     /// "user" or "assistant".
     pub role: String,
     pub text: String,
+    /// Pictures in an assistant reply (e.g. ones Copilot created).
+    #[serde(default)]
+    pub images: Vec<ImageRef>,
+}
+
+/// Part of a reply's text: Markdown, or the picture that sits there.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Segment<'a> {
+    Text(&'a str),
+    Image(&'a str),
+}
+
+const IMAGE_MARKER: &str = "[[copilot-image:";
+
+/// Split reply text at the picture markers the page leaves (`[[copilot-image:KEY]]`).
+pub fn split_image_markers(text: &str) -> Vec<Segment<'_>> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find(IMAGE_MARKER) {
+        let after = &rest[start + IMAGE_MARKER.len()..];
+        let Some(end) = after.find("]]") else { break };
+        let before = rest[..start].trim();
+        if !before.is_empty() {
+            out.push(Segment::Text(before));
+        }
+        out.push(Segment::Image(&after[..end]));
+        rest = &after[end + 2..];
+    }
+    let rest = rest.trim();
+    if !rest.is_empty() {
+        out.push(Segment::Text(rest));
+    }
+    out
+}
+
+/// Reply text without picture markers (for copying and the API).
+pub fn strip_image_markers(text: &str) -> String {
+    let parts: Vec<&str> = split_image_markers(text)
+        .into_iter()
+        .filter_map(|s| match s {
+            Segment::Text(t) => Some(t),
+            Segment::Image(_) => None,
+        })
+        .collect();
+    parts.join("\n\n")
+}
+
+/// A picture on the page; its bytes are fetched with [`Tab::load_image`].
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct ImageRef {
+    pub src: String,
+    #[serde(default)]
+    pub alt: String,
 }
 
 /// A file to hand to Copilot's own upload control.
@@ -126,6 +197,79 @@ pub struct Attachment {
     /// can't take an upload (or the user prefers it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+}
+
+/// Copilot's response modes, as its model picker offers them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub enum Mode {
+    /// "Auto: decides how long to think".
+    #[default]
+    #[serde(rename = "Magic")]
+    Auto,
+    /// "Quick Response: answers right away".
+    #[serde(rename = "Chat")]
+    Quick,
+    /// "Think Deeper: think longer for better answers".
+    #[serde(rename = "Reasoning")]
+    ThinkDeeper,
+}
+
+impl Mode {
+    pub const ALL: [Mode; 3] = [Mode::Auto, Mode::Quick, Mode::ThinkDeeper];
+
+    /// The name the page shows.
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::Auto => "Auto",
+            Mode::Quick => "Quick Response",
+            Mode::ThinkDeeper => "Think Deeper",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Mode::Auto => "Decides how long to think",
+            Mode::Quick => "Answers right away",
+            Mode::ThinkDeeper => "Thinks longer for better answers",
+        }
+    }
+
+    /// For saving in settings.
+    pub fn key(self) -> &'static str {
+        match self {
+            Mode::Auto => "auto",
+            Mode::Quick => "quick",
+            Mode::ThinkDeeper => "think-deeper",
+        }
+    }
+
+    /// From a saved key or an API model name ("copilot-quick", "think-deeper"...).
+    /// Anything else is Auto.
+    pub fn from_name(name: &str) -> Mode {
+        let name = name.to_ascii_lowercase();
+        if name.contains("quick") || name.contains("fast") {
+            Mode::Quick
+        } else if name.contains("think") || name.contains("deep") || name.contains("reason") {
+            Mode::ThinkDeeper
+        } else {
+            Mode::Auto
+        }
+    }
+}
+
+/// How the page sends a message.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendOptions {
+    /// Start a fresh conversation before sending.
+    pub new_chat: bool,
+    /// Paste documents as text rather than uploading them.
+    pub files_as_text: bool,
+    /// Pick this mode in Copilot's model picker first.
+    pub mode: Option<Mode>,
+    /// When documents pasted as text don't fit, send nothing and answer with
+    /// `too_long` so the caller can split them; otherwise they are cut short.
+    pub split_if_too_long: bool,
 }
 
 enum Command {
@@ -198,20 +342,38 @@ impl Tab {
 
     /// Ask the page to type `text` into Copilot's composer and press Send.
     /// The outcome arrives as [`PageEvent::SendResult`] with the same `id`.
-    /// With `new_chat`, the page starts a fresh conversation before sending.
-    pub fn send_message(
-        &self,
-        id: u64,
-        text: &str,
-        attachments: &[Attachment],
-        new_chat: bool,
-        files_as_text: bool,
-    ) {
+    pub fn send_message(&self, id: u64, text: &str, attachments: &[Attachment], options: &SendOptions) {
         let text = js_string(text);
         let files = serde_json::to_string(attachments).unwrap_or_else(|_| "[]".into());
+        let options = serde_json::to_string(options).unwrap_or_else(|_| "{}".into());
         self.eval(format!(
-            "window.__copilotBridge && window.__copilotBridge.send({id}, {text}, {files}, {{ newChat: {new_chat}, filesAsText: {files_as_text} }});"
+            "window.__copilotBridge && window.__copilotBridge.send({id}, {text}, {files}, {options});"
         ));
+    }
+
+    /// Press "Try Again" on the latest reply. The new reply streams in as usual;
+    /// the outcome of pressing arrives as [`PageEvent::RegenerateResult`].
+    pub fn regenerate(&self) {
+        self.eval("window.__copilotBridge && window.__copilotBridge.regenerate();".into());
+    }
+
+    /// Look for pictures in the latest reply for a while (they can appear after
+    /// the text); each new one arrives in [`PageEvent::ReplyImages`].
+    pub fn watch_reply_images(&self) {
+        self.eval("window.__copilotBridge && window.__copilotBridge.watchReplyImages();".into());
+    }
+
+    /// Fetch a picture's bytes inside the page (with its sign-in); they arrive
+    /// as [`PageEvent::ImageData`].
+    pub fn load_image(&self, src: &str) {
+        let src = js_string(src);
+        self.eval(format!("window.__copilotBridge && window.__copilotBridge.loadImage({src});"));
+    }
+
+    /// Press the page's "Stop generating" button. The outcome arrives as
+    /// [`PageEvent::Stopped`].
+    pub fn stop_generating(&self) {
+        self.eval("window.__copilotBridge && window.__copilotBridge.stop();".into());
     }
 
     pub fn new_chat(&self) {
@@ -476,4 +638,50 @@ fn open_page(
         window,
         events,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_markers_split_and_strip() {
+        let text = "Native sheet:\n\n[[copilot-image:img-2]]\n\nPreview:\n\n[[copilot-image:img-1]]";
+        assert_eq!(
+            split_image_markers(text),
+            vec![
+                Segment::Text("Native sheet:"),
+                Segment::Image("img-2"),
+                Segment::Text("Preview:"),
+                Segment::Image("img-1"),
+            ]
+        );
+        assert_eq!(strip_image_markers(text), "Native sheet:\n\nPreview:");
+        assert_eq!(split_image_markers("plain"), vec![Segment::Text("plain")]);
+    }
+
+    #[test]
+    fn mode_names() {
+        assert_eq!(Mode::from_name("copilot"), Mode::Auto);
+        assert_eq!(Mode::from_name("copilot-quick"), Mode::Quick);
+        assert_eq!(Mode::from_name("copilot-think-deeper"), Mode::ThinkDeeper);
+        assert_eq!(Mode::from_name("gpt-4o"), Mode::Auto);
+        for mode in Mode::ALL {
+            assert_eq!(Mode::from_name(mode.key()), mode);
+        }
+    }
+
+    #[test]
+    fn send_options_use_the_page_names() {
+        let options = SendOptions {
+            new_chat: true,
+            files_as_text: false,
+            mode: Some(Mode::ThinkDeeper),
+            split_if_too_long: true,
+        };
+        assert_eq!(
+            serde_json::to_string(&options).unwrap(),
+            r#"{"newChat":true,"filesAsText":false,"mode":"Reasoning","splitIfTooLong":true}"#
+        );
+    }
 }

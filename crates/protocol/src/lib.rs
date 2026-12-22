@@ -34,6 +34,8 @@ pub enum ChatEvent {
     /// The conversation's message count and the most it may hold, from the
     /// `throttling` block Copilot sends with its replies.
     Turns { used: u32, max: u32 },
+    /// Follow-up prompts Copilot suggests after its answer.
+    Suggestions(Vec<String>),
 }
 
 /// Message types that hold the answer text shown to the user.
@@ -56,6 +58,8 @@ fn is_progress_type(message_type: Option<&str>) -> bool {
 #[derive(Default, Debug)]
 pub struct TurnAssembler {
     texts: HashMap<String, String>,
+    /// The last follow-up suggestions reported, so repeats aren't sent again.
+    suggestions: Vec<String>,
 }
 
 impl TurnAssembler {
@@ -149,6 +153,20 @@ impl TurnAssembler {
                 continue;
             }
             let message_type = message.get("messageType").and_then(Value::as_str);
+            // Follow-up suggestions ride on Chat or InternalSuggestions messages.
+            if let Some(list) = message.get("suggestedResponses").and_then(Value::as_array) {
+                let texts: Vec<String> = list
+                    .iter()
+                    .filter_map(|s| s.get("text").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                if !texts.is_empty() && texts != self.suggestions {
+                    self.suggestions = texts.clone();
+                    events.push(ChatEvent::Suggestions(texts));
+                }
+            }
             if is_progress_type(message_type) {
                 if let Some(text) = message.get("text").and_then(Value::as_str) {
                     if !text.trim().is_empty() {
@@ -308,6 +326,17 @@ mod tests {
         let e = a.feed(&raw);
         assert_eq!(e.len(), 2);
         assert_eq!(e[1], ChatEvent::TurnCompleted { error: None });
+    }
+
+    #[test]
+    fn suggestions_are_reported_once() {
+        let mut a = TurnAssembler::new();
+        let update = r#"{"type":1,"target":"update","arguments":[{"messages":[{"author":"bot","messageType":"InternalSuggestions","suggestedResponses":[{"text":"Make it shorter"},{"text":" Turn this into a list "}]}]}]}"#;
+        assert_eq!(
+            a.feed(&frame(update)),
+            vec![ChatEvent::Suggestions(vec!["Make it shorter".into(), "Turn this into a list".into()])]
+        );
+        assert_eq!(a.feed(&frame(update)), vec![]);
     }
 
     #[test]

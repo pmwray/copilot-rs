@@ -58,6 +58,17 @@ pub fn save_files_as_text(on: bool) {
     set("files_as_text", json!(on));
 }
 
+/// Copilot's response mode for messages sent from the window.
+pub fn mode() -> webview::Mode {
+    get("mode")
+        .and_then(|v| v.as_str().map(webview::Mode::from_name))
+        .unwrap_or_default()
+}
+
+pub fn save_mode(mode: webview::Mode) {
+    set("mode", json!(mode.key()));
+}
+
 /// Parse a port typed by the user.
 pub fn parse_port(text: &str) -> Result<u16, String> {
     match text.trim().parse::<u32>() {

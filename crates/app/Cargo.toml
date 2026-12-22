@@ -24,6 +24,7 @@ base64.workspace = true
 zip = { version = "2", default-features = false, features = ["deflate"] }
 roxmltree = "0.21"
 pdf-extract = "0.9"
+imagesize = "0.15"
 
 [build-dependencies]
 embed-resource = "3"

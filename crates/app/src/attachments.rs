@@ -60,6 +60,34 @@ impl PendingAttachment {
     }
 }
 
+/// A document another program sent through the API (base64 data). The type is
+/// taken from the file name when the sender didn't give a useful one.
+pub fn from_api(name: &str, mime: &str, data_base64: &str) -> Result<Attachment> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_base64.trim())
+        .with_context(|| format!("{name}: file_data isn't valid base64"))?;
+    if bytes.len() as u64 > MAX_BYTES {
+        bail!("{name} is {}; the limit is {}", human_size(bytes.len() as u64), human_size(MAX_BYTES));
+    }
+    let path = Path::new(name);
+    let text = match crate::documents::to_markdown(path, &bytes) {
+        Some(Ok(text)) => Some(text),
+        Some(Err(error)) => {
+            log::warn!("no text copy of {name}: {error:#}");
+            None
+        }
+        None => None,
+    };
+    let by_name = mime_for(path);
+    let mime = if mime.is_empty() || mime == "application/octet-stream" { by_name } else { mime };
+    Ok(Attachment {
+        name: name.to_string(),
+        mime: mime.to_string(),
+        data: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        text,
+    })
+}
+
 fn display_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())

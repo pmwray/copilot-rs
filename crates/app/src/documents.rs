@@ -38,6 +38,100 @@ pub fn to_markdown(path: &Path, bytes: &[u8]) -> Option<Result<String>> {
     Some(result.map(|text| tidy(&text)))
 }
 
+// ---- Splitting across messages -----------------------------------------------------
+
+/// Room kept in each part for the instructions around the content.
+const PART_OVERHEAD: usize = 700;
+
+/// Split a question and its documents into several messages, each within `limit`
+/// characters. Every part but the last asks Copilot only to confirm it; the last
+/// carries the question. Content is cut at line breaks where possible, so table
+/// rows and bullets stay whole.
+pub fn split_into_parts(question: &str, docs: &[(String, String)], limit: usize) -> Vec<String> {
+    // Leave a margin: the editor counts line breaks its own way.
+    let room = (limit * 97 / 100).saturating_sub(PART_OVERHEAD).max(1000);
+
+    // Fill parts with document content.
+    let mut bodies: Vec<String> = vec![String::new()];
+    let push = |text: &str, bodies: &mut Vec<String>| {
+        let mut rest = text;
+        while !rest.is_empty() {
+            let current = bodies.last_mut().expect("never empty");
+            let space = room.saturating_sub(current.len());
+            if rest.len() <= space {
+                current.push_str(rest);
+                return;
+            }
+            if space < 200 && !current.is_empty() {
+                bodies.push(String::new());
+                continue;
+            }
+            // Cut at the last line break that fits, or mid-line if a line is huge.
+            let mut cut = floor_char_boundary(rest, space);
+            if let Some(at) = rest[..cut].rfind('\n') {
+                if at > space / 2 {
+                    cut = at + 1;
+                }
+            }
+            if cut == 0 {
+                cut = rest.chars().next().map(char::len_utf8).unwrap_or(rest.len());
+            }
+            current.push_str(&rest[..cut]);
+            rest = &rest[cut..];
+            bodies.push(String::new());
+        }
+    };
+    for (name, text) in docs {
+        push(&format!("\n\n--- Start of document: {name} ---\n"), &mut bodies);
+        push(text, &mut bodies);
+        push(&format!("\n--- End of document: {name} ---"), &mut bodies);
+    }
+    bodies.retain(|b| !b.trim().is_empty());
+    if bodies.is_empty() {
+        return vec![question.to_string()];
+    }
+
+    let total = bodies.len();
+    let names: Vec<&str> = docs.iter().map(|(name, _)| name.as_str()).collect();
+    let what = names.join(", ");
+    let question = question.trim();
+    bodies
+        .into_iter()
+        .enumerate()
+        .map(|(i, body)| {
+            let n = i + 1;
+            let body = body.trim();
+            if n < total {
+                format!(
+                    "I'm sending you the content of {what} in {total} parts because it is too long \
+                     for one message. This is part {n} of {total}. Don't answer yet: reply only with \
+                     \"Received part {n} of {total}\".\n\n{body}"
+                )
+            } else {
+                let ask = if question.is_empty() {
+                    "Confirm you have all of it and summarise it briefly.".to_string()
+                } else {
+                    question.to_string()
+                };
+                format!(
+                    "This is part {n} of {total}, the last part of {what}.\n\n{body}\n\n\
+                     That was everything. Using all {total} parts, answer this:\n\n{ask}"
+                )
+            }
+        })
+        .collect()
+}
+
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    if index >= text.len() {
+        return text.len();
+    }
+    while !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
 // ---- Plain text and PDF ------------------------------------------------------------
 
 fn plain_text(bytes: &[u8]) -> Result<String> {
@@ -874,6 +968,39 @@ mod tests {
         assert_eq!(to_markdown(Path::new("a.txt"), &utf16).unwrap().unwrap(), "hi");
         assert!(to_markdown(Path::new("photo.png"), b"\x89PNG").is_none());
         assert!(to_markdown(Path::new("old.doc"), b"\xD0\xCF").is_none());
+    }
+
+    #[test]
+    fn long_documents_split_into_parts() {
+        let rows: String = (0..3000).map(|i| format!("| row {i} | {} |\n", "x".repeat(40))).collect();
+        let docs = vec![("big.xlsx".to_string(), rows.clone()), ("notes.md".to_string(), "- one\n- two".to_string())];
+        let parts = split_into_parts("What is the total?", &docs, 50_000);
+        assert!(parts.len() >= 4, "{} parts", parts.len());
+        for (i, part) in parts.iter().enumerate() {
+            assert!(part.len() <= 50_000, "part {i} is {} long", part.len());
+        }
+        let n = parts.len();
+        assert!(parts[0].contains(&format!("This is part 1 of {n}")));
+        assert!(parts[0].contains(&format!("reply only with \"Received part 1 of {n}\"")));
+        let last = parts.last().unwrap();
+        assert!(last.ends_with("What is the total?"));
+        assert!(last.contains("--- End of document: notes.md ---"));
+        // Every row arrives exactly once, and no row is split between parts.
+        let all: String = parts.join("\n");
+        for i in [0, 1234, 2999] {
+            assert_eq!(all.matches(&format!("| row {i} |")).count(), 1);
+        }
+        for part in &parts[..n - 1] {
+            assert!(part.trim_end().ends_with('|'), "part ends mid-row");
+        }
+    }
+
+    #[test]
+    fn short_input_is_one_part() {
+        let docs = vec![("a.md".to_string(), "# Hi".to_string())];
+        let parts = split_into_parts("Summarise", &docs, 128_000);
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].contains("# Hi") && parts[0].ends_with("Summarise"));
     }
 
     #[test]

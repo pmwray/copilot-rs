@@ -24,6 +24,14 @@ use crate::{
 };
 
 pub const MODEL_ID: &str = "copilot";
+
+/// The models `/v1/models` lists: Copilot's response modes. Any model name
+/// containing "quick" or "think"/"deep" picks that mode; anything else is Auto.
+pub const MODELS: [(&str, &str); 3] = [
+    (MODEL_ID, "Auto: decides how long to think"),
+    ("copilot-quick", "Quick Response: answers right away"),
+    ("copilot-think-deeper", "Think Deeper: thinks longer for better answers"),
+];
 /// Longest we wait for Copilot to finish a non-streamed answer.
 const TURN_TIMEOUT: Duration = Duration::from_secs(600);
 /// Longest we wait for a conversation list/read/rename/delete.
@@ -192,16 +200,20 @@ async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if !authorized(&state, &headers) {
         return error(StatusCode::UNAUTHORIZED, "invalid_request_error", "Invalid API key");
     }
-    Json(json!({
-        "object": "list",
-        "data": [{
-            "id": MODEL_ID,
-            "object": "model",
-            "created": 0,
-            "owned_by": "microsoft-copilot",
-        }],
-    }))
-    .into_response()
+    // One "model" per Copilot response mode; the name picks the mode.
+    let data: Vec<_> = MODELS
+        .iter()
+        .map(|(id, description)| {
+            json!({
+                "id": id,
+                "object": "model",
+                "created": 0,
+                "owned_by": "microsoft-copilot",
+                "description": description,
+            })
+        })
+        .collect();
+    Json(json!({ "object": "list", "data": data })).into_response()
 }
 
 async fn chat_completions(
@@ -256,6 +268,7 @@ async fn chat_completions(
     };
     let job = ApiJob {
         id: id.clone(),
+        model: model.clone(),
         session,
         client,
         conversation_id: conversation_id.clone(),
@@ -263,6 +276,7 @@ async fn chat_completions(
         history: parsed.history,
         latest: parsed.latest,
         images: parsed.images,
+        files: parsed.files,
         events: events_tx,
     };
     if state.calls.send(ApiCall::Chat(job)).is_err() {

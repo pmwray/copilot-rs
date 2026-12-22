@@ -55,6 +55,51 @@
     document.querySelector('[role="textbox"][data-lexical-editor="true"]') ||
     document.querySelector('[role="textbox"][contenteditable="true"]');
   const sendButton = () => document.querySelector('button[aria-label="Send"]');
+  // Shown in place of Send while Copilot is answering ("Stop generating").
+  const stopButton = () =>
+    [...document.querySelectorAll("button")].find((b) => /^stop\b/i.test(b.getAttribute("aria-label") || ""));
+
+  // ---- Response mode (the composer's model picker) ------------------------------
+  // The picker button reads "Auto, Model Selector"; its menu items carry test ids
+  // gptSubMenuModelTrigger-Magic / -Chat / -Reasoning.
+  const MODE_LABELS = { Magic: "Auto", Chat: "Quick Response", Reasoning: "Think Deeper" };
+  const modeButton = () =>
+    [...document.querySelectorAll("button")].find((b) => /model selector/i.test(b.getAttribute("aria-label") || ""));
+  const currentMode = () => {
+    const button = modeButton();
+    return button ? (button.getAttribute("aria-label") || "").split(",")[0].trim() : null;
+  };
+  const closeMenus = () => {
+    for (const target of [document.activeElement, document.body, document]) {
+      if (target) target.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+    }
+  };
+  // Pick a mode before sending. Problems are reported but don't stop the send.
+  const setMode = async (key) => {
+    const wanted = MODE_LABELS[key];
+    if (!wanted) return;
+    const button = await waitFor(modeButton, 3000);
+    if (!button) {
+      post({ kind: "log", message: "mode: no model picker on the page" });
+      return;
+    }
+    if (currentMode() === wanted) return;
+    button.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    button.click();
+    const item = await waitFor(() => document.querySelector(`[data-testid="gptSubMenuModelTrigger-${key}"]`), 2000);
+    if (!item || item.getAttribute("aria-disabled") === "true") {
+      closeMenus();
+      post({ kind: "notice", message: `${wanted} isn't available right now, so this was sent with ${currentMode() || "the current mode"}.` });
+      return;
+    }
+    item.click();
+    if (!(await waitFor(() => currentMode() === wanted, 2000))) {
+      closeMenus();
+      post({ kind: "log", message: `mode: picked ${wanted} but the page shows ${currentMode()}` });
+    } else {
+      post({ kind: "log", message: `mode: ${wanted}` });
+    }
+  };
   // The sidebar's "New" link (it was labelled "New chat" in older builds).
   const newChatButton = () =>
     document.querySelector('a[aria-label="New" i], button[aria-label="New" i]') ||
@@ -262,6 +307,65 @@
 
   // ---- Transcript of an opened conversation --------------------------------
   // Converts the page's rendered reply HTML back to Markdown for the native view.
+  // Copilot's highlighted code blocks are a virtualized editor: one <div> per
+  // line, and only the visible lines exist. React holds the whole code, so read
+  // it from there and fall back to the lines on screen.
+  const codeBlockToMarkdown = (block) => {
+    let code = null;
+    const key = Object.keys(block).find((k) => k.startsWith("__reactFiber"));
+    for (let fiber = key && block[key], depth = 0; fiber && depth < 8 && code === null; fiber = fiber.return, depth++) {
+      const props = fiber.memoizedProps || {};
+      for (const value of Object.values(props)) {
+        if (value && typeof value === "object" && typeof value.originalCode === "string") {
+          code = value.originalCode;
+          break;
+        }
+      }
+    }
+    if (code === null) {
+      code = [...block.querySelectorAll("[data-line-index]")]
+        .map((line) => (line.getAttribute("data-line-empty") === "true" ? "" : line.textContent))
+        .join("\n");
+    }
+    const label = block.querySelector('[data-testid="one-copilot-code-identity"] span');
+    let lang = label ? label.textContent.trim().toLowerCase() : "";
+    // Copilot's labels, spelled as code-fence names the highlighter knows.
+    const FENCE_NAMES = {
+      "plain text": "", text: "", shell: "bash", "shell script": "bash", sh: "bash",
+      "c#": "cs", csharp: "cs", "c++": "cpp", "objective-c": "objc", "f#": "fs",
+      "visual basic": "vb", vba: "vb", batch: "bat", dockerfile: "dockerfile",
+    };
+    if (lang in FENCE_NAMES) lang = FENCE_NAMES[lang];
+    lang = lang.replace(/\s+/g, "-");
+    const fence = code.includes("```") ? "````" : "```";
+    return "\n\n" + fence + lang + "\n" + code.replace(/\n$/, "") + "\n" + fence + "\n\n";
+  };
+
+  // Pictures are reported by a short key; the page keeps the real address
+  // (a data: URL can be megabytes long, a blob: URL only works in the page).
+  const imageSources = new Map();
+  const imageKeys = new Map();
+  const imageKey = (src) => {
+    if (!imageKeys.has(src)) {
+      const key = "img-" + (imageKeys.size + 1);
+      imageKeys.set(src, key);
+      imageSources.set(key, src);
+    }
+    return imageKeys.get(src);
+  };
+  // Pictures in Copilot's part of a turn: ones it made or drew with code, not
+  // the user's uploads, source icons or avatars.
+  const replyImages = (turn) =>
+    [...turn.querySelectorAll("img")]
+      .filter((img) => {
+        if (img.closest(".fai-UserMessage, [data-testid=foot-note-div], [data-testid=sources-button-testid]")) return false;
+        if (img.closest(".fai-CopilotMessage__avatar")) return false;
+        const src = img.currentSrc || img.src || "";
+        if (!src || /favicon/i.test(src)) return false;
+        return img.naturalWidth >= 48 || img.naturalHeight >= 48 || img.alt === "Generated image";
+      })
+      .map((img) => ({ src: imageKey(img.currentSrc || img.src), alt: img.alt || "" }));
+
   const toMarkdown = (root) => {
     const inline = (node, depth) => {
       let out = "";
@@ -273,6 +377,26 @@
       if (node.nodeType !== Node.ELEMENT_NODE) return "";
       const tag = node.tagName.toLowerCase();
       if (node.getAttribute("aria-hidden") === "true" || tag === "button" || tag === "svg") return "";
+      // A code block is a hidden <span> holding the code, followed by the
+      // highlighted block, which renders a while after the page loads (until
+      // then the sibling is empty or missing). The span speaks for both.
+      const isCodeSpan = (el) => el && el.tagName === "SPAN" && el.hidden && el.textContent.trim() !== "";
+      if (isCodeSpan(node)) {
+        const next = node.nextElementSibling;
+        const block = next && next.querySelector(".scriptor-component-code-block");
+        if (block) return codeBlockToMarkdown(block);
+        if (next && next.textContent.trim()) return ""; // some other hidden copy
+        const code = node.textContent;
+        const fence = code.includes("```") ? "````" : "```";
+        return "\n\n" + fence + "\n" + code.replace(/\n$/, "") + "\n" + fence + "\n\n";
+      }
+      if (isCodeSpan(node.previousElementSibling) && (node.querySelector(".scriptor-component-code-block") || !node.textContent.trim())) {
+        return "";
+      }
+      // Other hidden copies. Only the attribute: while the page loads, whole
+      // replies are briefly display:none.
+      if (node.hidden) return "";
+      if (node.classList.contains("scriptor-component-code-block")) return codeBlockToMarkdown(node);
       switch (tag) {
         case "h1": case "h2": case "h3": case "h4": case "h5": case "h6":
           return "\n\n" + "#".repeat(Number(tag[1])) + " " + inline(node, depth).trim() + "\n\n";
@@ -293,7 +417,13 @@
           const href = node.getAttribute("href");
           return href && /^https?:/.test(href) ? `[${text || href}](${href})` : text;
         }
-        case "img": return node.alt ? `![${node.alt}](${node.src})` : "";
+        // A marker where the picture sits; the app draws it there (see replyImages).
+        case "img": {
+          const src = node.currentSrc || node.src || "";
+          const big = node.naturalWidth >= 48 || node.naturalHeight >= 48;
+          if (!src || /favicon/i.test(src) || !big) return "";
+          return `\n\n[[copilot-image:${imageKey(src)}]]\n\n`;
+        }
         case "blockquote":
           return "\n\n" + inline(node, depth).trim().split("\n").map((l) => "> " + l).join("\n") + "\n\n";
         case "ul": case "ol": {
@@ -337,9 +467,18 @@
     for (const turn of document.querySelectorAll('[data-testid="m365-chat-llm-web-ui-chat-message"]')) {
       const user = turn.querySelector(".fai-UserMessage__message");
       if (user && user.innerText.trim()) turns.push({ role: "user", text: user.innerText.trim() });
+      let answered = false;
       for (const reply of turn.querySelectorAll('[data-testid="markdown-reply"]')) {
         const text = toMarkdown(reply);
-        if (text) turns.push({ role: "assistant", text });
+        if (text) {
+          turns.push({ role: "assistant", text, images: [] });
+          answered = true;
+        }
+      }
+      const images = replyImages(turn);
+      if (images.length) {
+        if (answered) turns[turns.length - 1].images = images;
+        else turns.push({ role: "assistant", text: "", images });
       }
     }
     return turns;
@@ -350,8 +489,41 @@
     if (!id) return;
     let previous = "";
     let stableFor = 0;
+    let loadedOlder = false;
     const start = Date.now();
-    while (Date.now() - start < 20000 && conversationIdFromPath() === id) {
+    const turnCount = () => document.querySelectorAll('[data-testid="m365-chat-llm-web-ui-chat-message"]').length;
+    // Long conversations open on their latest turns; older ones load as the
+    // first is scrolled into view. Keep going until no more arrive.
+    const loadOlder = async () => {
+      for (let i = 0; i < 40 && conversationIdFromPath() === id; i++) {
+        const first = document.querySelector('[data-testid="m365-chat-llm-web-ui-chat-message"]');
+        if (!first) return;
+        const count = turnCount();
+        first.scrollIntoView({ block: "start" });
+        // Older turns load only once the list is right at its top.
+        let box = first.parentElement;
+        while (box && !(box.scrollHeight > box.clientHeight + 10 && /(auto|scroll)/.test(getComputedStyle(box).overflowY))) {
+          box = box.parentElement;
+        }
+        if (box) {
+          box.scrollTop = 0;
+          box.scrollBy(0, -5000);
+          box.dispatchEvent(new Event("scroll"));
+          // The page listens for the wheel to ask for more.
+          box.dispatchEvent(new WheelEvent("wheel", { deltaY: -2000, bubbles: true, cancelable: true }));
+        }
+        if (!(await waitFor(() => turnCount() > count, 3000))) {
+          post({ kind: "log", message: `no older turns (${count} loaded)` });
+          return;
+        }
+        post({ kind: "log", message: `loaded older turns: ${count} -> ${turnCount()}` });
+      }
+    };
+    while (Date.now() - start < 60000 && conversationIdFromPath() === id) {
+      if (!loadedOlder && turnCount() > 0) {
+        loadedOlder = true;
+        await loadOlder();
+      }
       const signature = JSON.stringify(readTranscript());
       if (signature !== "[]" && signature === previous) {
         stableFor += 300;
@@ -561,6 +733,7 @@
         }
         const box = await waitFor(composer, 15000);
         if (!box) throw new Error("Copilot composer not found (are you signed in?)");
+        if (options.mode) await setMode(options.mode);
         if (hasFiles) {
           // Documents go in as text when asked to, or when Copilot won't take uploads.
           const canUpload = uploadAvailable();
@@ -572,6 +745,16 @@
                 upload.map((f) => f.name).join(", ") +
                 " can't be pasted as text"
             );
+          }
+          if (asText.length && options.splitIfTooLong) {
+            // Too long for one message: let the app send it in parts instead.
+            const limit = composerLimit();
+            const needed = text.length + asText.reduce((n, f) => n + f.text.length + f.name.length * 2 + 80, 0);
+            if (needed > limit * 0.97) {
+              post({ kind: "log", message: `documents need ${needed} characters, more than ${limit}; asking the app to split them` });
+              post({ kind: "send_result", id, ok: false, tooLong: true, limit, error: "too long for one message" });
+              return;
+            }
           }
           if (asText.length) {
             const fitted = withDocuments(text, asText, composerLimit());
@@ -745,6 +928,103 @@
       }
     },
 
+    // Press "Try Again" on the latest reply. In this page it opens a small menu
+    // (try again, or with another mode); pick the plain retry.
+    async regenerate() {
+      try {
+        const buttons = [...document.querySelectorAll("button")].filter((b) =>
+          /^(try again|regenerate)/i.test(b.getAttribute("aria-label") || "")
+        );
+        const button = buttons[buttons.length - 1];
+        if (!button) throw new Error("Copilot's Try Again button isn't showing for this reply");
+        if (button.disabled || button.getAttribute("aria-disabled") === "true") {
+          throw new Error("Copilot won't try this reply again");
+        }
+        button.click();
+        if (button.getAttribute("aria-haspopup") === "menu") {
+          const items = await waitFor(() => {
+            const found = [...document.querySelectorAll("[role=menuitem], [role=menuitemradio]")];
+            return found.length ? found : null;
+          }, 3000);
+          if (!items) throw new Error("Try Again's menu didn't open");
+          const item =
+            items.find((e) => /^(try again|regenerate)\b/i.test((e.innerText || "").trim())) ||
+            items.find((e) => /\bauto\b/i.test(e.innerText || "")) ||
+            items[0];
+          post({ kind: "log", message: "try again: " + items.map((e) => (e.innerText || "").trim().replace(/\s+/g, " ")).join(" | ") + " -> " + (item.innerText || "").trim() });
+          if (item.getAttribute("aria-disabled") === "true") throw new Error("Try Again isn't available right now");
+          item.click();
+        }
+        post({ kind: "regenerate_result", ok: true });
+      } catch (error) {
+        closeMenus();
+        post({ kind: "regenerate_result", ok: false, error: String((error && error.message) || error) });
+      }
+    },
+
+    // After a reply, pictures can take a while to arrive; report each one found
+    // in the latest turn for up to a minute.
+    async watchReplyImages() {
+      const seen = new Set();
+      const start = Date.now();
+      while (Date.now() - start < 60000) {
+        const turns = document.querySelectorAll('[data-testid="m365-chat-llm-web-ui-chat-message"]');
+        const last = turns[turns.length - 1];
+        if (last) {
+          const fresh = replyImages(last).filter((i) => !seen.has(i.src));
+          for (const image of fresh) seen.add(image.src);
+          if (fresh.length) post({ kind: "reply_images", images: fresh });
+        }
+        await sleep(1500);
+      }
+    },
+
+    // Read a picture's bytes in the page (blob: URLs and signed images only work here).
+    async loadImage(key) {
+      const src = imageSources.get(key) || key;
+      try {
+        const response = await nativeFetch(src);
+        if (!response.ok) throw new Error("answered " + response.status);
+        const blob = await response.blob();
+        const dataUrl = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result);
+          reader.onerror = () => reject(reader.error);
+          reader.readAsDataURL(blob);
+        });
+        const comma = dataUrl.indexOf(",");
+        let mime = blob.type || dataUrl.slice(5, dataUrl.indexOf(";"));
+        // Some pictures come as octet-stream: sniff the common formats.
+        if (!/^image\//.test(mime)) {
+          const head = atob(dataUrl.slice(comma + 1, comma + 25));
+          mime = head.startsWith("\x89PNG") ? "image/png"
+            : head.startsWith("\xff\xd8") ? "image/jpeg"
+            : head.startsWith("GIF8") ? "image/gif"
+            : head.startsWith("RIFF") && head.slice(8, 12) === "WEBP" ? "image/webp"
+            : mime;
+        }
+        post({ kind: "image_data", src: key, mime, data: dataUrl.slice(comma + 1) });
+      } catch (error) {
+        post({ kind: "image_data", src: key, error: String((error && error.message) || error) });
+      }
+    },
+
+    // For inspection: what a transcript read would report right now.
+    readTranscript() {
+      return readTranscript();
+    },
+
+    async stop() {
+      // The button appears a moment after sending; give it a little time.
+      const button = await waitFor(stopButton, 3000);
+      if (!button) {
+        post({ kind: "stopped", ok: false, error: "Copilot's Stop generating button isn't showing" });
+        return;
+      }
+      button.click();
+      const gone = await waitFor(() => !stopButton(), 5000);
+      post({ kind: "stopped", ok: true, error: gone ? null : "Stop was pressed but Copilot is still answering" });
+    },
     async refreshUsage() {
       if (!lastUsageRequest) {
         post({ kind: "log", message: "usage: no request captured yet" });

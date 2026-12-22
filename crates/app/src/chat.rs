@@ -18,13 +18,15 @@ use gpui_component::{
     v_flex,
 };
 use protocol::{ChatEvent, TurnAssembler};
-use webview::{Attachment, COPILOT_URL, HistoryItem, PageEvent, Tab};
+use webview::{Attachment, COPILOT_URL, HistoryItem, Mode, PageEvent, SendOptions, Tab};
 
 use crate::api_server::ApiServer;
 use crate::api_tabs::{Control, MainOp, TabSummary};
 
 mod settings_page;
 mod usage_page;
+mod mode_stop;
+mod extras;
 
 /// The API side of the window: its server, plus the tab manager's channels.
 pub struct Api {
@@ -55,6 +57,8 @@ struct Message {
     /// Characters Copilot received for a user message, when more than its text
     /// (documents pasted in as text).
     sent_chars: Option<usize>,
+    /// Pictures in an assistant reply.
+    images: Vec<extras::ReplyImage>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -132,6 +136,20 @@ pub struct ChatView {
     settings_open: bool,
     /// The usage page is showing in place of the chat.
     usage_open: bool,
+    /// Copilot's response mode for messages sent from the window.
+    mode: Mode,
+    /// Stop was pressed; waiting for the page to confirm.
+    stopping: bool,
+    /// Follow-ups Copilot suggested after its last reply.
+    suggestions: Vec<SharedString>,
+    /// Text last copied with a message's Copy button (it reads "Copied").
+    copied: Option<SharedString>,
+    /// Documents too long for one message: the parts still to send, how many
+    /// there are in all, files that go with the last, and the user message.
+    parts: std::collections::VecDeque<String>,
+    parts_total: usize,
+    parts_files: Vec<Attachment>,
+    parts_message: u64,
     /// Copilot's allowances, as last read from the page.
     usage: Option<crate::usage::Usage>,
     /// Messages in this conversation and the most it may hold, from Copilot.
@@ -251,6 +269,14 @@ impl ChatView {
             api_control,
             settings_open: false,
             usage_open: false,
+            mode: crate::settings::mode(),
+            stopping: false,
+            suggestions: Vec::new(),
+            copied: None,
+            parts: Default::default(),
+            parts_total: 0,
+            parts_files: Vec::new(),
+            parts_message: 0,
             usage: None,
             turns: None,
             _usage_refresh: None,
@@ -275,6 +301,7 @@ impl ChatView {
             text: text.into(),
             files: Vec::new(),
             sent_chars: None,
+            images: Vec::new(),
         });
         self.scroll.scroll_to_bottom();
         self.messages.len() - 1
@@ -304,6 +331,7 @@ impl ChatView {
             .update(cx, |state, cx| state.set_value("", window, cx));
 
         let attachments = std::mem::take(&mut self.attachments);
+        self.suggestions.clear();
         let index = self.push(Role::User, text.clone());
         self.messages[index].files = attachments.iter().map(|a| a.name.clone().into()).collect();
         let id = self.messages[index].id;
@@ -343,9 +371,17 @@ impl ChatView {
         .detach();
     }
 
+    fn send_options(&self) -> SendOptions {
+        SendOptions {
+            new_chat: false,
+            files_as_text: crate::settings::files_as_text(),
+            mode: Some(self.mode),
+            split_if_too_long: true,
+        }
+    }
+
     fn send(&mut self, id: u64, text: String, files: Vec<Attachment>) {
-        self.page
-            .send_message(id, &text, &files, false, crate::settings::files_as_text());
+        self.page.send_message(id, &text, &files, &self.send_options());
         self.last_send = Some(LastSend {
             id,
             text,
@@ -410,7 +446,7 @@ impl ChatView {
             self.progress = Some("Sending…".into());
             self.assembler = TurnAssembler::new();
             self.page
-                .send_message(last.id, &last.text, &last.files, false, crate::settings::files_as_text());
+                .send_message(last.id, &last.text, &last.files, &self.send_options());
         }
     }
 
@@ -457,6 +493,9 @@ impl ChatView {
         self.last_send = None;
         self.assembler = TurnAssembler::new();
         self.turns = None;
+        self.stopping = false;
+        self.suggestions.clear();
+        self.cancel_parts();
     }
 
     fn new_chat(&mut self, cx: &mut Context<Self>) {
@@ -805,11 +844,23 @@ impl ChatView {
                     self.on_chat_event(chat_event, cx);
                 }
             }
-            PageEvent::SendResult { id, ok, error, chars } => {
+            PageEvent::SendResult { too_long: Some(true), limit, .. } if self.streaming => {
+                self.start_parts(limit.unwrap_or(128_000), cx);
+            }
+            PageEvent::SendResult { id, ok, error, chars, .. } => {
                 if let (true, Some(chars)) = (ok, chars) {
+                    let in_parts = self.parts_total > 0;
                     if let Some(message) = self.messages.iter_mut().find(|m| m.id == id) {
-                        message.sent_chars = Some(chars);
+                        // In parts, the message's size is all the parts together.
+                        message.sent_chars = Some(if in_parts {
+                            message.sent_chars.unwrap_or(0) + chars
+                        } else {
+                            chars
+                        });
                     }
+                }
+                if !ok {
+                    self.cancel_parts();
                 }
                 if ok {
                     self.progress = Some("Waiting for Copilot…".into());
@@ -839,7 +890,10 @@ impl ChatView {
                         } else {
                             Role::Assistant
                         };
-                        self.push(role, turn.text);
+                        let index = self.push(role, turn.text);
+                        if !turn.images.is_empty() {
+                            self.add_images(index, turn.images);
+                        }
                     }
                     if self.messages.is_empty() {
                         self.push(Role::Notice, "This conversation has no messages to show.");
@@ -854,6 +908,10 @@ impl ChatView {
             } => self.on_nav_result(id, ok, error, title, cx),
             PageEvent::Log { message } => log::info!("bridge: {message}"),
             PageEvent::Usage { data } => self.set_usage(&data),
+            PageEvent::Stopped { ok, error } => self.on_stopped(ok, error, cx),
+            PageEvent::ReplyImages { images } => self.on_reply_images(images),
+            PageEvent::ImageData { src, mime, data, error } => self.on_image_data(src, mime, data, error),
+            PageEvent::RegenerateResult { ok, error } => self.on_regenerate_result(ok, error),
             PageEvent::Notice { message } => {
                 log::info!("bridge notice: {message}");
                 self.push(Role::Notice, message);
@@ -890,8 +948,15 @@ impl ChatView {
                 self.scroll.scroll_to_bottom();
             }
             ChatEvent::Progress { text } => self.progress = Some(text.into()),
+            ChatEvent::Suggestions(list) => {
+                // Mid-way through a document in parts, suggestions are beside the point.
+                if self.parts.is_empty() {
+                    self.suggestions = list.into_iter().map(SharedString::from).collect();
+                }
+            }
             ChatEvent::TurnCompleted { error } => {
                 if let Some(error) = error {
+                    self.cancel_parts();
                     if self.pending_reply.is_none() {
                         self.fail_or_retry(format!("Copilot reported: {error}"), cx);
                         return;
@@ -901,6 +966,14 @@ impl ChatView {
                 self.streaming = false;
                 self.pending_reply = None;
                 self.progress = None;
+                self.stopping = false;
+                if !self.parts.is_empty() {
+                    self.send_next_part(cx);
+                    return;
+                }
+                self.parts_total = 0;
+                // Pictures can show up in the page after the text has finished.
+                self.page.watch_reply_images();
                 self.schedule_history_refresh(cx);
                 self.schedule_usage_refresh(cx);
             }
@@ -1216,7 +1289,45 @@ impl ChatView {
             .into_any_element()
     }
 
-    fn render_message(&self, message: &Message, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_message(&self, index: usize, message: &Message, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = self.render_message_body(message, cx).into_any_element();
+        if message.role == Role::Notice {
+            return body;
+        }
+        // Actions show once a reply has finished streaming.
+        let finished = !(self.streaming && self.pending_reply == Some(index));
+        let user = message.role == Role::User;
+        v_flex()
+            .w_full()
+            .gap_1()
+            .when(user, |this| this.items_end())
+            .child(body)
+            .when(!message.images.is_empty(), |this| this.child(self.render_images(message, cx)))
+            .when(finished, |this| this.child(self.render_message_actions(index, message, cx)))
+            .into_any_element()
+    }
+
+    fn render_message_body(&self, message: &Message, cx: &mut Context<Self>) -> impl IntoElement {
+        // A reply is Markdown with pictures where the page had them.
+        let segments: Vec<gpui::AnyElement> = if message.role == Role::Assistant {
+            webview::split_image_markers(&message.text)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(n, segment)| match segment {
+                    webview::Segment::Text(text) => Some(
+                        TextView::markdown(
+                            ("msg", message.id as usize * 64 + n),
+                            SharedString::from(text.to_string()),
+                        )
+                        .selectable(true)
+                        .into_any_element(),
+                    ),
+                    webview::Segment::Image(key) => self.render_image_by_key(message, key, cx),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let theme = cx.theme();
         match message.role {
             Role::User => h_flex().w_full().justify_end().child(
@@ -1250,10 +1361,7 @@ impl ChatView {
                     }),
             ),
             Role::Assistant => h_flex().w_full().child(
-                div().w_full().max_w(px(760.)).child(
-                    TextView::markdown(("msg", message.id as usize), message.text.clone())
-                        .selectable(true),
-                ),
+                v_flex().w_full().max_w(px(760.)).gap_3().children(segments),
             ),
             Role::Notice => h_flex().w_full().justify_center().child(
                 div()
@@ -1303,8 +1411,11 @@ impl Render for ChatView {
         let messages: Vec<_> = self
             .messages
             .iter()
-            .map(|message| self.render_message(message, cx).into_any_element())
+            .enumerate()
+            .map(|(index, message)| self.render_message(index, message, cx).into_any_element())
             .collect();
+        let suggestions = (!self.streaming && !self.suggestions.is_empty())
+            .then(|| self.render_suggestions(cx).into_any_element());
 
         let transcript = div()
             .id("transcript")
@@ -1329,6 +1440,7 @@ impl Render for ChatView {
                         )
                     })
                     .children(messages)
+                    .children(suggestions)
                     .when_some(self.progress.clone(), |this, progress| {
                         this.child(
                             div()
@@ -1367,19 +1479,19 @@ impl Render for ChatView {
                             .disabled(self.streaming)
                             .on_click(cx.listener(|this, _, _, cx| this.pick_attachments(cx))),
                     )
+                    .child(self.render_mode_picker(cx))
                     .child(div().flex_1().min_w_0().child(Textarea::new(&self.composer)))
-                    .child(
-                        Button::new("send")
-                            .primary()
-                            .label("Send")
-                            .loading(self.streaming)
-                            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-                    ),
+                    .child(self.render_send_or_stop(cx)),
             );
 
         h_flex()
             .id("chat-root")
             .size_full()
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" && this.streaming {
+                    this.stop(cx);
+                }
+            }))
             .bg(theme.background)
             .text_color(theme.foreground)
             .drag_over::<ExternalPaths>(move |style, _, _, _| {
