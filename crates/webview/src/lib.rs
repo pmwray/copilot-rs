@@ -63,7 +63,11 @@ pub enum PageEvent {
         id: u64,
         ok: bool,
         error: Option<String>,
+        /// Characters actually sent, documents pasted as text included.
+        chars: Option<usize>,
     },
+    /// Copilot's `UsageStatus` reply: allowances, what is left, when they reset.
+    Usage { data: serde_json::Value },
     /// The user's saved conversations, newest first, from the page's nav pane.
     History {
         chats: Vec<HistoryItem>,
@@ -87,6 +91,9 @@ pub enum PageEvent {
     },
     /// Diagnostic text from the bridge.
     Log { message: String },
+    /// Something the user should know about a send (e.g. documents were pasted
+    /// as text, or cut short).
+    Notice { message: String },
     /// The user closed the page window (it is hidden, not destroyed).
     WindowHidden,
     /// The host failed to start.
@@ -115,6 +122,10 @@ pub struct Attachment {
     pub mime: String,
     /// Base64 file contents.
     pub data: String,
+    /// The document as Markdown, pasted into the message instead when Copilot
+    /// can't take an upload (or the user prefers it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 enum Command {
@@ -188,11 +199,18 @@ impl Tab {
     /// Ask the page to type `text` into Copilot's composer and press Send.
     /// The outcome arrives as [`PageEvent::SendResult`] with the same `id`.
     /// With `new_chat`, the page starts a fresh conversation before sending.
-    pub fn send_message(&self, id: u64, text: &str, attachments: &[Attachment], new_chat: bool) {
+    pub fn send_message(
+        &self,
+        id: u64,
+        text: &str,
+        attachments: &[Attachment],
+        new_chat: bool,
+        files_as_text: bool,
+    ) {
         let text = js_string(text);
         let files = serde_json::to_string(attachments).unwrap_or_else(|_| "[]".into());
         self.eval(format!(
-            "window.__copilotBridge && window.__copilotBridge.send({id}, {text}, {files}, {{ newChat: {new_chat} }});"
+            "window.__copilotBridge && window.__copilotBridge.send({id}, {text}, {files}, {{ newChat: {new_chat}, filesAsText: {files_as_text} }});"
         ));
     }
 
@@ -210,6 +228,11 @@ impl Tab {
     }
 
     /// Re-fetch the conversation list; it arrives as [`PageEvent::History`].
+    /// Ask the page for its usage allowances again; they arrive as [`PageEvent::Usage`].
+    pub fn refresh_usage(&self) {
+        self.eval("window.__copilotBridge && window.__copilotBridge.refreshUsage();".into());
+    }
+
     pub fn refresh_history(&self) {
         self.eval("window.__copilotBridge && window.__copilotBridge.refreshHistory();".into());
     }

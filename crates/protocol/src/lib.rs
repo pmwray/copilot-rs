@@ -31,6 +31,9 @@ pub enum ChatEvent {
     Progress { text: String },
     /// The bot finished answering. `error` is set when the hub reported a failure.
     TurnCompleted { error: Option<String> },
+    /// The conversation's message count and the most it may hold, from the
+    /// `throttling` block Copilot sends with its replies.
+    Turns { used: u32, max: u32 },
 }
 
 /// Message types that hold the answer text shown to the user.
@@ -128,6 +131,15 @@ impl TurnAssembler {
     }
 
     fn feed_update(&mut self, update: &Value, events: &mut Vec<ChatEvent>) {
+        if let Some(throttling) = update.get("throttling") {
+            let count = |key: &str| throttling.get(key).and_then(Value::as_u64).map(|n| n as u32);
+            if let (Some(used), Some(max)) = (
+                count("numUserMessagesInConversation"),
+                count("maxNumUserMessagesInConversation"),
+            ) {
+                events.push(ChatEvent::Turns { used, max });
+            }
+        }
         let Some(messages) = update.get("messages").and_then(Value::as_array) else {
             return;
         };
@@ -296,5 +308,20 @@ mod tests {
         let e = a.feed(&raw);
         assert_eq!(e.len(), 2);
         assert_eq!(e[1], ChatEvent::TurnCompleted { error: None });
+    }
+
+    #[test]
+    fn throttling_reports_turns() {
+        let mut a = TurnAssembler::new();
+        let e = a.feed(&frame(
+            r#"{"type":2,"item":{"throttling":{"numUserMessagesInConversation":3,"maxNumUserMessagesInConversation":30},"result":{"value":"Success"}}}"#,
+        ));
+        assert_eq!(
+            e,
+            vec![
+                ChatEvent::Turns { used: 3, max: 30 },
+                ChatEvent::TurnCompleted { error: None },
+            ]
+        );
     }
 }

@@ -109,6 +109,10 @@ pub enum ConversationOp {
         id: String,
         reply: Reply<()>,
     },
+    /// The account's usage allowances, as JSON for `/v1/usage`.
+    Usage {
+        reply: Reply<serde_json::Value>,
+    },
 }
 
 pub type Reply<T> = flume::Sender<Result<T, ApiError>>;

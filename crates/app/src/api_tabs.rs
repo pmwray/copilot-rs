@@ -37,6 +37,8 @@ pub enum MainOp {
     Status(String),
     /// What each API tab is doing, for the sidebar's tab list.
     Tabs(Vec<TabSummary>),
+    /// An API tab read Copilot's usage allowances (the account's, shared by all tabs).
+    Usage(serde_json::Value),
 }
 
 /// One API tab, as the sidebar shows it.
@@ -629,6 +631,9 @@ impl Manager {
                     let _ = s.job.events.send(JobEvent::Conversation(id));
                 }
             }
+            PageEvent::Usage { data } => {
+                let _ = main.send(MainOp::Usage(data));
+            }
             PageEvent::Frame { data } => {
                 for chat_event in tab.assembler.feed(&data) {
                     on_chat_event(tab, chat_event, &main);
@@ -681,7 +686,9 @@ impl Manager {
                 }
             }
             PageEvent::Fatal { error } => drop_reason = Some(format!("Copilot tab failed: {error}")),
-            PageEvent::Log { message } => log::info!("API tab {key}: {message}"),
+            PageEvent::Log { message } | PageEvent::Notice { message } => {
+                log::info!("API tab {key}: {message}")
+            }
             PageEvent::WindowHidden => {
                 // The user closed the page window.
                 tab.visible = false;
@@ -833,6 +840,7 @@ fn start_next(tab: &mut ApiTab, next_request: &mut u64) {
                     name: image.name.clone(),
                     mime: image.mime.clone(),
                     data: image.data.clone(),
+                    text: None,
                 })
                 .collect();
             if !continues {
@@ -844,7 +852,7 @@ fn start_next(tab: &mut ApiTab, next_request: &mut u64) {
             let request = *next_request;
             *next_request += 1;
             tab.assembler = TurnAssembler::new();
-            tab.tab.send_message(request, &prompt, &images, !continues);
+            tab.tab.send_message(request, &prompt, &images, !continues, false);
             tab.state = State::Streaming(Box::new(Streaming {
                 job,
                 retried,
@@ -881,7 +889,7 @@ fn on_chat_event(tab: &mut ApiTab, event: ChatEvent, main: &flume::Sender<MainOp
                 }
             }
         }
-        ChatEvent::Progress { .. } => {}
+        ChatEvent::Progress { .. } | ChatEvent::Turns { .. } => {}
         ChatEvent::TurnCompleted { error } => match error {
             Some(error) if s.last_text.is_none() => fail_or_retry(tab, &error),
             error => finish(tab, error, main),

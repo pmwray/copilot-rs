@@ -48,6 +48,16 @@ pub fn save_api_port(port: u16) {
     set("api_port", json!(port));
 }
 
+/// Paste documents into the message as text rather than uploading them.
+/// (They are pasted anyway when Copilot's upload is unavailable.)
+pub fn files_as_text() -> bool {
+    get("files_as_text").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+pub fn save_files_as_text(on: bool) {
+    set("files_as_text", json!(on));
+}
+
 /// Parse a port typed by the user.
 pub fn parse_port(text: &str) -> Result<u16, String> {
     match text.trim().parse::<u32>() {

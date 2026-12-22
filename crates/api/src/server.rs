@@ -140,6 +140,8 @@ fn router(state: AppState) -> Router {
                 .post(rename_conversation)
                 .delete(delete_conversation),
         )
+        .route("/v1/usage", get(usage))
+        .route("/usage", get(usage))
         .route("/health", get(|| async { "ok" }))
         .fallback(unknown_route)
         .with_state(state)
@@ -438,6 +440,14 @@ async fn ask<T>(
     }
 }
 
+/// Copilot's usage allowances: what is left of each, and when it resets.
+async fn usage(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    match ask(&state, &headers, |reply| ConversationOp::Usage { reply }).await {
+        Ok(value) => Json(value).into_response(),
+        Err(response) => response,
+    }
+}
+
 async fn list_conversations(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match ask(&state, &headers, |reply| ConversationOp::List { reply }).await {
         Ok(list) => Json(json!({
@@ -577,6 +587,9 @@ mod tests {
                             None => Err(ApiError::not_found(&id)),
                         });
                     }
+                    ApiCall::Conversations(ConversationOp::Usage { reply }) => {
+                        let _ = reply.send(Ok(json!({ "object": "usage", "meters": [] })));
+                    }
                     ApiCall::Conversations(ConversationOp::Delete { id, reply }) => {
                         let before = chats.len();
                         chats.retain(|c| c.id != id);
@@ -670,6 +683,14 @@ mod tests {
         )
         .await;
         assert!(body.contains(r#""conversation_id":"c-new""#), "{body}");
+    }
+
+    #[tokio::test]
+    async fn usage_endpoint() {
+        let addr = start(None);
+        let (status, body) = request(addr, "GET", "/v1/usage", "", None).await;
+        assert_eq!(status, 200);
+        assert!(body.contains(r#""object":"usage""#), "{body}");
     }
 
     #[tokio::test]

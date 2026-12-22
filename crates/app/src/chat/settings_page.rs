@@ -7,6 +7,7 @@ use gpui::{
 use gpui_component::{
     ActiveTheme as _, Icon, Sizable as _, h_flex,
     button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
     input::Input,
     menu::{DropdownMenu as _, PopupMenuItem},
     v_flex,
@@ -28,7 +29,8 @@ impl ChatView {
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
                 let current = crate::theme::current(cx);
                 let names = crate::theme::names(cx);
-                let (toggle, reload, settings) = (view.clone(), view.clone(), view.clone());
+                let (toggle, reload, settings, usage) =
+                    (view.clone(), view.clone(), view.clone(), view.clone());
                 menu.min_w(px(200.))
                     .submenu("Theme", window, cx, move |menu, _, _| {
                         names.iter().fold(menu, |menu, name| {
@@ -62,6 +64,9 @@ impl ChatView {
                         });
                     }))
                     .separator()
+                    .item(PopupMenuItem::new("Usage…").on_click(move |_, _, cx| {
+                        let _ = usage.update(cx, |this, cx| this.open_usage(cx));
+                    }))
                     .item(PopupMenuItem::new("Settings…").on_click(move |_, window, cx| {
                         let _ = settings.update(cx, |this, cx| this.open_settings(window, cx));
                     }))
@@ -70,6 +75,7 @@ impl ChatView {
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_open = true;
+        self.usage_open = false;
         self.settings_note = None;
         let port = match &self.api_server {
             Some(server) => server.port(),
@@ -179,6 +185,28 @@ impl ChatView {
                                 .child(message),
                         )
                     }),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .max_w(px(520.))
+                    .child(div().text_lg().child("Attachments"))
+                    .child(
+                        Checkbox::new("files-as-text")
+                            .label("Paste documents into the message as text")
+                            .checked(crate::settings::files_as_text())
+                            .on_click(|checked, window, _| {
+                                crate::settings::save_files_as_text(*checked);
+                                window.refresh();
+                            }),
+                    )
+                    .child(help(
+                        "Word, PowerPoint, Excel, PDF and text files are turned into Markdown, \
+                         keeping headings, bullet points and tables. This happens anyway when \
+                         Copilot's upload is unavailable. Images are always uploaded. A message \
+                         holds about 128,000 characters, so long documents are cut short."
+                            .into(),
+                    )),
             )
     }
 }

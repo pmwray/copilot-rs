@@ -5,8 +5,10 @@ mod api_tabs;
 mod assets;
 mod attachments;
 mod chat;
+mod documents;
 mod settings;
 mod theme;
+mod usage;
 
 use std::time::Duration;
 

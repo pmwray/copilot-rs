@@ -41,10 +41,21 @@ impl PendingAttachment {
     pub fn load(&self) -> Result<Attachment> {
         let bytes = std::fs::read(&self.path)
             .with_context(|| format!("reading {}", self.path.display()))?;
+        // A Markdown copy, for when the page can't take the upload. A document we
+        // can't convert still uploads; the page reports it if it can't.
+        let text = match crate::documents::to_markdown(&self.path, &bytes) {
+            Some(Ok(text)) => Some(text),
+            Some(Err(error)) => {
+                log::warn!("no text copy of {}: {error:#}", self.name);
+                None
+            }
+            None => None,
+        };
         Ok(Attachment {
             name: self.name.clone(),
             mime: mime_for(&self.path).to_string(),
             data: base64::engine::general_purpose::STANDARD.encode(bytes),
+            text,
         })
     }
 }

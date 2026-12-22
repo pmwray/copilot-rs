@@ -39,6 +39,17 @@ A native Microsoft Copilot (consumer, copilot.com) desktop client written in Rus
 * **Attachments**: pick files with **Attach** or drop them on the window. They are
   handed to the page's own upload control (`#upload-file-button`), so Copilot uploads
   them exactly as the website would. Free accounts have a daily file allowance.
+* **Documents as text**: when Copilot's upload is unavailable (the control is missing
+  or disabled), or when **Settings → Paste documents into the message as text** is on,
+  documents are pasted into the message as Markdown instead, between
+  `--- Start of document: name ---` and `--- End of document: name ---` lines.
+  Word (.docx), PowerPoint (.pptx) and Excel (.xlsx) keep their headings, bullet and
+  numbered lists (with nesting), bold/italic, links and tables. Every sheet becomes a
+  table, up to 2,000 rows by 60 columns. PDFs give their text only, and text and code
+  files pass through as they are. Copilot's composer takes at most 128,000 characters
+  (the bridge reads the live limit), so long documents are cut at a line break with a
+  note saying how much was included. Images, and old .doc/.xls/.ppt files, still need
+  the upload.
 
 ## Build & run (Windows)
 
@@ -182,6 +193,28 @@ The port is set in **Settings**: the cog at the top of the sidebar, then *Settin
 (default 4141). Saving moves the running server to the new port straight away and
 remembers it in `settings.json`. The new port is opened before the old one closes, so
 a port that's in use leaves the server where it was.
+
+## Usage and context size
+
+Copilot's page reads the account's allowances from `UsageStatus`
+(`substrate.office.com/m365Copilot/UsageStatus`). The bridge passes on the page's own
+reply, and asks again a few seconds after each answer.
+
+* **Status bar** (under the chat): the daily allowance, messages today and file uploads.
+  An allowance that is out or nearly out shows in red with its reset time. The right-hand
+  side shows this chat's message count against its limit (from the `throttling` block in
+  Copilot's replies) and an estimated context size. Click the left-hand side to open the
+  usage page.
+* **Usage page** (cog → **Usage…**): every allowance with a bar, what is left and when it
+  resets, plus OneDrive storage, and the current conversation's figures.
+* **API**: `GET /v1/usage` returns the same allowances as JSON (`resource`, `label`,
+  `total`, `remaining`, `has_access`, `reset_at` in Unix seconds).
+
+Copilot doesn't report tokens. The context figure counts the characters sent and received
+in this window, including documents pasted as text, at about four characters a token. When
+the daily allowance (`CostQuota`) runs out, Copilot stops answering until it resets. When
+file uploads (`FileReference`) run out, Copilot disables its upload button, and documents
+are pasted as text instead.
 
 ## Sign-in and storage
 

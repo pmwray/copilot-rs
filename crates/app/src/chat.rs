@@ -24,6 +24,7 @@ use crate::api_server::ApiServer;
 use crate::api_tabs::{Control, MainOp, TabSummary};
 
 mod settings_page;
+mod usage_page;
 
 /// The API side of the window: its server, plus the tab manager's channels.
 pub struct Api {
@@ -51,6 +52,9 @@ struct Message {
     text: SharedString,
     /// File names sent with a user message.
     files: Vec<SharedString>,
+    /// Characters Copilot received for a user message, when more than its text
+    /// (documents pasted in as text).
+    sent_chars: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -126,6 +130,13 @@ pub struct ChatView {
 
     /// The settings page is showing in place of the chat.
     settings_open: bool,
+    /// The usage page is showing in place of the chat.
+    usage_open: bool,
+    /// Copilot's allowances, as last read from the page.
+    usage: Option<crate::usage::Usage>,
+    /// Messages in this conversation and the most it may hold, from Copilot.
+    turns: Option<(u32, u32)>,
+    _usage_refresh: Option<Task<()>>,
     port_input: Entity<InputState>,
     /// Outcome of the last settings change: (worked, message).
     settings_note: Option<(bool, SharedString)>,
@@ -239,6 +250,10 @@ impl ChatView {
             api_tabs: Vec::new(),
             api_control,
             settings_open: false,
+            usage_open: false,
+            usage: None,
+            turns: None,
+            _usage_refresh: None,
             port_input,
             settings_note: None,
             _subscriptions: subscriptions,
@@ -259,6 +274,7 @@ impl ChatView {
             role,
             text: text.into(),
             files: Vec::new(),
+            sent_chars: None,
         });
         self.scroll.scroll_to_bottom();
         self.messages.len() - 1
@@ -328,7 +344,8 @@ impl ChatView {
     }
 
     fn send(&mut self, id: u64, text: String, files: Vec<Attachment>) {
-        self.page.send_message(id, &text, &files, false);
+        self.page
+            .send_message(id, &text, &files, false, crate::settings::files_as_text());
         self.last_send = Some(LastSend {
             id,
             text,
@@ -392,7 +409,8 @@ impl ChatView {
         if let Some(last) = &self.last_send {
             self.progress = Some("Sending…".into());
             self.assembler = TurnAssembler::new();
-            self.page.send_message(last.id, &last.text, &last.files, false);
+            self.page
+                .send_message(last.id, &last.text, &last.files, false, crate::settings::files_as_text());
         }
     }
 
@@ -438,6 +456,7 @@ impl ChatView {
         self.retry_pending = false;
         self.last_send = None;
         self.assembler = TurnAssembler::new();
+        self.turns = None;
     }
 
     fn new_chat(&mut self, cx: &mut Context<Self>) {
@@ -470,6 +489,43 @@ impl ChatView {
             timer.await;
             page.refresh_history();
         }));
+    }
+
+    /// Read the allowances again shortly after a turn, once Copilot has counted it.
+    fn schedule_usage_refresh(&mut self, cx: &mut Context<Self>) {
+        let page = self.page.clone();
+        let timer = cx.background_executor().timer(Duration::from_secs(3));
+        self._usage_refresh = Some(cx.spawn(async move |_, _| {
+            timer.await;
+            page.refresh_usage();
+        }));
+    }
+
+    fn set_usage(&mut self, data: &serde_json::Value) {
+        match crate::usage::Usage::parse(data, crate::usage::now()) {
+            Some(usage) => {
+                log::info!(
+                    "usage: {}",
+                    usage
+                        .meters
+                        .iter()
+                        .map(|m| format!("{} {}/{}", m.resource, m.remaining, m.total))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                self.usage = Some(usage);
+            }
+            None => log::warn!("usage: couldn't read the reply"),
+        }
+    }
+
+    /// Characters in this conversation so far, documents pasted as text included.
+    fn context_chars(&self) -> usize {
+        self.messages
+            .iter()
+            .filter(|m| m.role != Role::Notice)
+            .map(|m| m.sent_chars.unwrap_or(0).max(m.text.len()))
+            .sum()
     }
 
     fn info(&self, id: &str) -> Option<ConversationInfo> {
@@ -630,6 +686,7 @@ impl ChatView {
             MainOp::RefreshHistory => self.schedule_history_refresh(cx),
             MainOp::Status(status) => self.api_tabs_status = status.into(),
             MainOp::Tabs(tabs) => self.api_tabs = tabs,
+            MainOp::Usage(data) => self.set_usage(&data),
             MainOp::Conversation(op) => match op {
                 ConversationOp::List { reply } => {
                     let result = if self.history.is_empty() && self.connection != Connection::Ready
@@ -663,6 +720,17 @@ impl ChatView {
                     } else {
                         self.request_delete(id, Some(reply));
                     }
+                }
+                ConversationOp::Usage { reply } => {
+                    let _ = reply.send(match &mut self.usage {
+                        Some(usage) => {
+                            usage.refresh_texts(crate::usage::now());
+                            Ok(usage.to_json())
+                        }
+                        None => Err(ApiError::unavailable(
+                            "Copilot hasn't reported usage yet; it does when its page loads",
+                        )),
+                    });
                 }
                 ConversationOp::Get { reply, .. } => {
                     // Reading is done in an API tab; never routed here.
@@ -737,7 +805,12 @@ impl ChatView {
                     self.on_chat_event(chat_event, cx);
                 }
             }
-            PageEvent::SendResult { ok, error, .. } => {
+            PageEvent::SendResult { id, ok, error, chars } => {
+                if let (true, Some(chars)) = (ok, chars) {
+                    if let Some(message) = self.messages.iter_mut().find(|m| m.id == id) {
+                        message.sent_chars = Some(chars);
+                    }
+                }
                 if ok {
                     self.progress = Some("Waiting for Copilot…".into());
                 } else if self.streaming {
@@ -780,6 +853,11 @@ impl ChatView {
                 title,
             } => self.on_nav_result(id, ok, error, title, cx),
             PageEvent::Log { message } => log::info!("bridge: {message}"),
+            PageEvent::Usage { data } => self.set_usage(&data),
+            PageEvent::Notice { message } => {
+                log::info!("bridge notice: {message}");
+                self.push(Role::Notice, message);
+            }
             PageEvent::WindowHidden => self.page_visible = false,
             PageEvent::Fatal { error } => {
                 self.push(Role::Notice, format!("Web session failed: {error}"));
@@ -789,6 +867,12 @@ impl ChatView {
     }
 
     fn on_chat_event(&mut self, event: ChatEvent, cx: &mut Context<Self>) {
+        if let ChatEvent::Turns { used, max } = event {
+            if self.streaming {
+                self.turns = Some((used, max));
+            }
+            return;
+        }
         // Frames for turns we didn't start (e.g. history replay) are ignored.
         if !self.streaming {
             return;
@@ -818,7 +902,9 @@ impl ChatView {
                 self.pending_reply = None;
                 self.progress = None;
                 self.schedule_history_refresh(cx);
+                self.schedule_usage_refresh(cx);
             }
+            ChatEvent::Turns { .. } => {}
         }
     }
 
@@ -1312,7 +1398,13 @@ impl Render for ChatView {
                     .h_full()
                     .overflow_hidden()
                     .when(self.settings_open, |this| this.child(self.render_settings_page(cx)))
-                    .when(!self.settings_open, |this| this.child(transcript).child(composer)),
+                    .when(self.usage_open && !self.settings_open, |this| {
+                        this.child(self.render_usage_page(cx))
+                    })
+                    .when(!self.settings_open && !self.usage_open, |this| {
+                        this.child(transcript).child(composer)
+                    })
+                    .child(self.render_status_bar(cx)),
             )
     }
 }

@@ -217,11 +217,31 @@
       post({ kind: "log", message: "history decode failed: " + error });
     }
   };
+  // ---- Usage allowances ----------------------------------------------------------
+  // The page asks UsageStatus for its allowances (daily quota, file uploads, ...).
+  let lastUsageRequest = null;
+  const reportUsage = (response) =>
+    response
+      .json()
+      .then((data) => {
+        if (data && data.meteringInformation) post({ kind: "usage", data });
+        else post({ kind: "log", message: "usage: unexpected reply " + JSON.stringify(data).slice(0, 200) });
+      })
+      .catch((error) => post({ kind: "log", message: "usage: " + error }));
   const nativeFetch = window.fetch;
   window.fetch = async function (input, init) {
     const response = await nativeFetch.apply(this, arguments);
     try {
-      const url = typeof input === "string" ? input : input && input.url;
+      // A string, a URL object or a Request.
+      const url = input instanceof Request ? input.url : input ? String(input) : "";
+      if (url && /\/m365Copilot\/UsageStatus/i.test(url)) {
+        // Keep the page's own request so it can be asked again after each turn.
+        lastUsageRequest = {
+          input: input instanceof Request ? input.clone() : url,
+          init: init ? { ...init, signal: undefined } : undefined,
+        };
+        reportUsage(response.clone());
+      }
       if (url && url.includes("/_serverFn/")) {
         response
           .clone()
@@ -403,6 +423,68 @@
   };
   const uploadsBusy = () =>
     !!document.querySelector('[role="progressbar"], [class*="ttachment" i] [aria-busy="true"]');
+  // Copilot can turn uploads off (signed out, plan limits, some chat modes): the
+  // input goes away or the "Add attachments" button is disabled.
+  const uploadAvailable = () => {
+    const input = fileInput();
+    if (!input || input.disabled) return false;
+    const button = [...document.querySelectorAll("button")].find((b) =>
+      /add attachments|upload/i.test(b.getAttribute("aria-label") || "")
+    );
+    return !(button && (button.disabled || button.getAttribute("aria-disabled") === "true"));
+  };
+  // The composer's character limit, read from its React props (128,000 today).
+  const composerLimit = () => {
+    const el = composer();
+    const key = el && Object.keys(el).find((k) => k.startsWith("__reactFiber$"));
+    for (let fiber = key ? el[key] : null, depth = 0; fiber && depth < 60; fiber = fiber.return, depth++) {
+      const limit = fiber.memoizedProps && fiber.memoizedProps.maxLength;
+      if (typeof limit === "number" && limit > 1000) return limit;
+    }
+    return 128000;
+  };
+  // The message with documents pasted in after it, as Markdown, cut to fit the
+  // composer's limit. Returns the text and notes for the user.
+  const withDocuments = (text, docs, limit) => {
+    const notes = [];
+    const head = (doc) => `\n\n--- Start of document: ${doc.name} ---\n`;
+    const tail = (doc) => `\n--- End of document: ${doc.name} ---`;
+    const cutNote = (doc, kept) =>
+      `\n\n[The rest of ${doc.name} was left out: it has ${doc.text.length.toLocaleString()} characters and only ${kept.toLocaleString()} fit in one message.]`;
+    // Keep a margin: the editor counts line breaks its own way.
+    let budget = Math.floor(limit * 0.97) - text.length;
+    for (const doc of docs) budget -= head(doc).length + tail(doc).length + 200;
+    if (budget < docs.length * 500) {
+      throw new Error("The message is too long to add the documents to it");
+    }
+    // Share the room fairly: short documents keep all of theirs and the rest is
+    // split between the long ones.
+    const allowance = new Map();
+    let left = budget;
+    const pending = [...docs].sort((a, b) => a.text.length - b.text.length);
+    while (pending.length) {
+      const share = Math.floor(left / pending.length);
+      const doc = pending.shift();
+      const take = Math.min(doc.text.length, share);
+      allowance.set(doc, take);
+      left -= take;
+    }
+    let out = text;
+    for (const doc of docs) {
+      const keep = allowance.get(doc);
+      let body = doc.text;
+      if (keep < body.length) {
+        // Cut at a line break so a table row or bullet isn't split.
+        const at = body.lastIndexOf("\n", keep);
+        body = body.slice(0, at > keep * 0.8 ? at : keep) + cutNote(doc, keep);
+        notes.push(
+          `${doc.name} was too long for one message: about ${Math.round((100 * keep) / doc.text.length)}% of it was included.`
+        );
+      }
+      out += head(doc) + body + tail(doc);
+    }
+    return { text: out.trim(), notes };
+  };
 
   // ---- Rename / delete (nav pane actions) -------------------------------------
   // The page sends these as {data: {action, ...fields, state}} to the same server
@@ -464,7 +546,9 @@
 
   window.__copilotBridge = {
     async send(id, text, files, options) {
-      const hasFiles = !!(files && files.length);
+      files = files || [];
+      options = options || {};
+      let hasFiles = files.length > 0;
       try {
         if (options && options.newChat && conversationIdFromPath()) {
           // Start a fresh conversation and give the page a moment to switch to it.
@@ -477,6 +561,31 @@
         }
         const box = await waitFor(composer, 15000);
         if (!box) throw new Error("Copilot composer not found (are you signed in?)");
+        if (hasFiles) {
+          // Documents go in as text when asked to, or when Copilot won't take uploads.
+          const canUpload = uploadAvailable();
+          const asText = files.filter((f) => typeof f.text === "string" && (options.filesAsText || !canUpload));
+          const upload = files.filter((f) => !asText.includes(f));
+          if (upload.length && !canUpload) {
+            throw new Error(
+              "Copilot's upload is unavailable right now, and " +
+                upload.map((f) => f.name).join(", ") +
+                " can't be pasted as text"
+            );
+          }
+          if (asText.length) {
+            const fitted = withDocuments(text, asText, composerLimit());
+            text = fitted.text;
+            post({
+              kind: "log",
+              message: `pasting ${asText.map((f) => f.name).join(", ")} as text (${canUpload ? "setting" : "upload unavailable"}); message is ${text.length} characters`,
+            });
+            if (!canUpload) post({ kind: "notice", message: "Copilot's upload is unavailable, so documents were pasted into the message as text." });
+            for (const note of fitted.notes) post({ kind: "notice", message: note });
+          }
+          files = upload;
+          hasFiles = files.length > 0;
+        }
         if (hasFiles) {
           await attach(files);
           // Give the page a moment to start uploading, then wait for it to finish.
@@ -549,7 +658,8 @@
         if (!button) {
           throw new Error(
             hasFiles
-              ? "Copilot didn't accept the attachment (open the web page to see why; free plans have a daily file limit)"
+              ? "Copilot didn't accept the attachment (open the web page to see why; free plans have a daily file limit). " +
+                  "To send documents as text instead, tick \"Paste documents into the message as text\" in Settings."
               : "Send button did not become enabled"
           );
         }
@@ -578,7 +688,7 @@
           ok = !!(await waitFor(sent, 3000));
         }
         if (!ok) throw new Error("Copilot didn't send the message (Send was pressed but nothing happened)");
-        post({ kind: "send_result", id, ok: true });
+        post({ kind: "send_result", id, ok: true, chars: text.length });
       } catch (error) {
         post({ kind: "send_result", id, ok: false, error: String((error && error.message) || error) });
       }
@@ -635,6 +745,24 @@
       }
     },
 
+    async refreshUsage() {
+      if (!lastUsageRequest) {
+        post({ kind: "log", message: "usage: no request captured yet" });
+        return;
+      }
+      try {
+        const { input, init } = lastUsageRequest;
+        const response = await nativeFetch(typeof input === "string" ? input : input.clone(), init);
+        if (!response.ok) {
+          // The page's sign-in has moved on; it asks again itself on its next load.
+          post({ kind: "log", message: "usage refresh answered " + response.status });
+          return;
+        }
+        reportUsage(response);
+      } catch (error) {
+        post({ kind: "log", message: "usage refresh failed: " + error });
+      }
+    },
     async refreshHistory() {
       if (!lastHistoryRequest) {
         post({ kind: "log", message: "no history request captured yet" });
