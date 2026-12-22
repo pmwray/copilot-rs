@@ -15,27 +15,12 @@ fn themes_dir() -> std::path::PathBuf {
     webview::app_data_dir().join("themes")
 }
 
-fn settings_path() -> std::path::PathBuf {
-    webview::app_data_dir().join("settings.json")
-}
-
 fn saved_theme() -> Option<String> {
-    let text = std::fs::read_to_string(settings_path()).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    value.get("theme")?.as_str().map(str::to_string)
+    crate::settings::get("theme")?.as_str().map(str::to_string)
 }
 
 fn save_theme(name: &str) {
-    let path = settings_path();
-    let mut value: serde_json::Value = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
-    value["theme"] = serde_json::json!(name);
-    if let Err(error) = std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap_or_default())
-    {
-        log::warn!("couldn't save settings: {error}");
-    }
+    crate::settings::set("theme", serde_json::json!(name));
 }
 
 fn wanted_theme() -> String {
@@ -88,23 +73,19 @@ pub fn current(cx: &App) -> SharedString {
     Theme::global(cx).theme_name().clone()
 }
 
-/// Move to the next installed theme and remember the choice.
-pub fn cycle(cx: &mut App) {
-    let names: Vec<SharedString> = ThemeRegistry::global(cx)
+/// Installed themes, sorted.
+pub fn names(cx: &App) -> Vec<SharedString> {
+    ThemeRegistry::global(cx)
         .sorted_themes()
         .iter()
         .map(|theme| theme.name.clone())
-        .collect();
-    if names.is_empty() {
-        return;
-    }
-    let current = current(cx);
-    let next = names
-        .iter()
-        .position(|name| *name == current)
-        .map(|i| names[(i + 1) % names.len()].clone())
-        .unwrap_or_else(|| names[0].clone());
-    if apply(&next, cx) {
-        save_theme(&next);
+        .collect()
+}
+
+/// Switch to a theme and remember the choice.
+pub fn choose(name: &str, cx: &mut App) {
+    if apply(name, cx) {
+        save_theme(name);
+        cx.refresh_windows();
     }
 }

@@ -6,11 +6,13 @@
 //! Every request becomes an [`ApiCall`] that the app carries out through its
 //! copilot.com pages.
 
+pub mod client;
 mod openai;
 mod server;
 
+pub use client::Client;
 pub use openai::{ChatMessage, MessageContent, compose_prompt};
-pub use server::{ServerConfig, spawn};
+pub use server::{DEFAULT_PORT, ServerConfig, ServerHandle, spawn};
 
 /// Work the HTTP server hands to the app.
 #[derive(Debug)]
@@ -27,6 +29,9 @@ pub struct ApiJob {
     /// Caller-chosen session key (`X-Session-Id` header or `session_id` field).
     /// Requests with the same key share one Copilot tab.
     pub session: Option<String>,
+    /// The local program that sent the request, when it can be told. Requests
+    /// without a session key get a tab per program.
+    pub client: Option<Client>,
     /// Continue this saved Copilot conversation (`X-Conversation-Id` header or
     /// `conversation_id` field) instead of matching on the message history.
     pub conversation_id: Option<String>,

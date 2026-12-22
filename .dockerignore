@@ -1,0 +1,5 @@
+target
+dist
+*.png
+!crates/**/*.png
+.git

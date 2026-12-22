@@ -1,9 +1,14 @@
 //! Runs API requests in hidden copilot.com tabs, one tab per API session.
 //!
 //! * A request with a session key (`X-Session-Id`) always goes to that session's tab.
+//!   Without one, the program that sent it is the session: each program, and
+//!   each VS Code window, gets its own tab. Within a tab, a request that carries
+//!   on one of the tab's earlier conversations reopens it.
 //! * A request naming a conversation goes to the tab already on it, or opens it.
 //! * Otherwise a request whose history repeats what a tab last exchanged
-//!   continues that tab's chat; anything else gets a new tab.
+//!   continues that tab's chat (spacing differences are ignored).
+//! * Anything else takes over an idle tab that no session owns, starting a new
+//!   chat there; a new tab opens only when every tab is busy.
 //!
 //! Each tab runs one request at a time; different tabs run in parallel. Tabs
 //! close after sitting idle, and at most `max_tabs` are open at once.
@@ -16,7 +21,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use api::{
-    ApiCall, ApiError, ApiJob, ConversationDetail, ConversationOp, JobEvent, Reply, Role, Turn,
+    ApiCall, ApiError, ApiJob, Client, ConversationDetail, ConversationOp, JobEvent, Reply, Role, Turn,
     compose_prompt,
 };
 use protocol::{ChatEvent, TurnAssembler};
@@ -65,12 +70,14 @@ impl Settings {
                 .unwrap_or(default)
         };
         Self {
-            max_tabs: number("COPILOT_API_TABS", 3).max(1) as usize,
+            max_tabs: number("COPILOT_API_TABS", 4).max(1) as usize,
             idle_close: Duration::from_secs(60 * number("COPILOT_API_IDLE_MINUTES", 10)),
         }
     }
 }
 
+/// How many earlier conversations a tab remembers for follow-ups.
+const RECENT_CONVERSATIONS: usize = 8;
 const READY_TIMEOUT: Duration = Duration::from_secs(90);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(45);
 /// Longest wait for the first text after pressing Send.
@@ -114,8 +121,25 @@ impl Task {
 /// What the API last exchanged in a tab's conversation, to recognise follow-ups.
 #[derive(Clone, PartialEq, Debug)]
 struct Known {
+    /// The Copilot conversation it happened in, once known.
+    conversation: Option<String>,
     system: Option<String>,
     transcript: Vec<Turn>,
+}
+
+impl Known {
+    /// Whether a request's history repeats this exchange. Spacing is ignored:
+    /// clients trim or re-wrap the replies they send back.
+    fn continued_by(&self, system: Option<&str>, history: &[Turn]) -> bool {
+        let same = |a: &str, b: &str| a.split_whitespace().eq(b.split_whitespace());
+        same(self.system.as_deref().unwrap_or(""), system.unwrap_or(""))
+            && self.transcript.len() == history.len()
+            && self
+                .transcript
+                .iter()
+                .zip(history)
+                .all(|(a, b)| a.role == b.role && same(&a.text, &b.text))
+    }
 }
 
 struct Streaming {
@@ -153,6 +177,8 @@ struct ApiTab {
     tab: Tab,
     events: flume::Receiver<PageEvent>,
     session: Option<String>,
+    /// The program whose requests this tab serves, when the session is its.
+    client: Option<Client>,
     ready: bool,
     challenge: bool,
     /// The page window is on screen.
@@ -163,6 +189,9 @@ struct ApiTab {
     pinned: bool,
     conversation: Option<String>,
     known: Option<Known>,
+    /// Earlier conversations of this tab, newest first, so a client switching
+    /// back to one (another chat thread, after a title request) carries on in it.
+    recent: VecDeque<Known>,
     queue: VecDeque<Task>,
     state: State,
     assembler: TurnAssembler,
@@ -173,6 +202,40 @@ struct ApiTab {
 impl ApiTab {
     fn busy(&self) -> bool {
         !matches!(self.state, State::Idle) || !self.queue.is_empty()
+    }
+
+    /// Whether another request may take this tab over: no session owns it, or
+    /// the program that owned it has exited.
+    fn free(&self) -> bool {
+        match (&self.session, &self.client) {
+            (None, _) => true,
+            (Some(_), Some(client)) => !api::client::is_running(client.pid),
+            (Some(_), None) => false,
+        }
+    }
+
+    /// Move the current conversation to `recent` before the tab leaves it.
+    fn set_aside(&mut self) {
+        let Some(known) = self.known.take() else {
+            return;
+        };
+        if known.conversation.is_none() {
+            return;
+        }
+        self.recent.retain(|k| k.conversation != known.conversation);
+        self.recent.push_front(known);
+        self.recent.truncate(RECENT_CONVERSATIONS);
+    }
+
+    /// An earlier conversation of this tab that a request's history carries on.
+    fn recent_conversation(&self, system: Option<&str>, history: &[Turn]) -> Option<String> {
+        if history.is_empty() {
+            return None;
+        }
+        self.recent
+            .iter()
+            .find(|k| k.continued_by(system, history))
+            .and_then(|k| k.conversation.clone())
     }
 
     fn show(&mut self, visible: bool) {
@@ -234,6 +297,8 @@ struct TabView<'a> {
     conversation: Option<&'a str>,
     known: Option<&'a Known>,
     busy: bool,
+    /// Another request may take it over (see [`ApiTab::free`]).
+    free: bool,
     last_used: Instant,
 }
 
@@ -253,24 +318,41 @@ fn choose(tabs: &[TabView], wants: &Wants, max_tabs: usize) -> Choice {
     } else if !wants.history.is_empty() {
         let matches = |t: &TabView| {
             t.session.is_none()
-                && t.known.is_some_and(|k| {
-                    k.system.as_deref() == wants.system && k.transcript == wants.history
-                })
+                && t.known.is_some_and(|k| k.continued_by(wants.system, wants.history))
         };
         if let Some(i) = tabs.iter().position(matches) {
             return Choice::Existing(i);
         }
     }
+    // Take over an idle tab that nobody owns (or whose program has exited) rather
+    // than opening another: one with nothing to continue first, then the least
+    // recently used.
+    let idle = |t: &&TabView| !t.busy && t.free;
+    if let Some((i, _)) = tabs
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| idle(t))
+        .min_by_key(|(_, t)| (t.known.is_some(), t.last_used))
+    {
+        return Choice::Reuse(i);
+    }
     if tabs.len() < max_tabs {
         return Choice::New;
     }
-    // At the limit: take over the least recently used idle tab.
+    // At the limit: take over the least recently used idle tab, even a session's.
     tabs.iter()
         .enumerate()
         .filter(|(_, t)| !t.busy)
         .min_by_key(|(_, t)| t.last_used)
         .map(|(i, _)| Choice::Reuse(i))
         .unwrap_or(Choice::Wait)
+}
+
+fn tab_title(session: Option<&str>) -> String {
+    match session {
+        Some(session) => format!("Copilot — API tab ({session})"),
+        None => "Copilot — API tab".to_string(),
+    }
 }
 
 // ---- Manager ---------------------------------------------------------------------------
@@ -363,6 +445,7 @@ impl Manager {
                             tab.conversation = None;
                             tab.known = None;
                         }
+                        tab.recent.retain(|k| k.conversation.as_deref() != Some(id.as_str()));
                     }
                 }
                 let _ = self.main.send(MainOp::Conversation(op));
@@ -372,10 +455,19 @@ impl Manager {
 
     /// Put a task on the right tab, opening one if needed.
     fn place(&mut self, task: Task) {
+        // Without a session key, each program gets its own tab.
+        let (session, client) = match &task {
+            Task::Chat { job, .. } => match (&job.session, &job.client) {
+                (Some(session), _) => (Some(session.clone()), None),
+                (None, Some(client)) => (Some(client.key()), Some(client.clone())),
+                (None, None) => (None, None),
+            },
+            Task::Read { .. } => (None, None),
+        };
         let choice = {
             let wants = match &task {
                 Task::Chat { job, .. } => Wants {
-                    session: job.session.as_deref(),
+                    session: session.as_deref(),
                     conversation: job.conversation_id.as_deref(),
                     system: job.system.as_deref(),
                     history: &job.history,
@@ -395,25 +487,28 @@ impl Manager {
                     conversation: t.conversation.as_deref(),
                     known: t.known.as_ref(),
                     busy: t.busy(),
+                    free: t.free(),
                     last_used: t.last_used,
                 })
                 .collect();
             choose(&views, &wants, self.settings.max_tabs)
-        };
-        let session = match &task {
-            Task::Chat { job, .. } => job.session.clone(),
-            Task::Read { .. } => None,
         };
         let index = match choice {
             Choice::Existing(i) => i,
             Choice::Reuse(i) => {
                 let tab = &mut self.tabs[i];
                 log::info!("API tab {} reused for session {session:?}", tab.key);
+                if tab.session != session {
+                    // A different owner: forget what the last one talked about.
+                    tab.recent.clear();
+                    tab.tab.set_title(&tab_title(session.as_deref()));
+                }
                 tab.session = session;
+                tab.client = client;
                 tab.known = None;
                 i
             }
-            Choice::New => self.open_tab(session),
+            Choice::New => self.open_tab(session, client),
             Choice::Wait => {
                 self.waiting.push_back(task);
                 self.report_status();
@@ -426,12 +521,8 @@ impl Manager {
         self.report_status();
     }
 
-    fn open_tab(&mut self, session: Option<String>) -> usize {
-        let title = match &session {
-            Some(session) => format!("Copilot — API tab (session {session})"),
-            None => "Copilot — API tab".to_string(),
-        };
-        let (tab, events) = self.host.open_tab(&title, false);
+    fn open_tab(&mut self, session: Option<String>, client: Option<Client>) -> usize {
+        let (tab, events) = self.host.open_tab(&tab_title(session.as_deref()), false);
         log::info!("API tab {} opened (session {session:?})", tab.id());
         let now = Instant::now();
         self.tabs.push(ApiTab {
@@ -439,6 +530,8 @@ impl Manager {
             tab,
             events,
             session,
+            client,
+            recent: VecDeque::new(),
             ready: false,
             challenge: false,
             visible: false,
@@ -688,9 +781,29 @@ fn start_next(tab: &mut ApiTab, next_request: &mut u64) {
                 since: Instant::now(),
             };
         }
-        Task::Chat { job, retried } => {
+        Task::Chat { mut job, retried } => {
+            let carries_on = |tab: &ApiTab, job: &ApiJob| {
+                !job.history.is_empty()
+                    && tab.conversation.is_some()
+                    && tab
+                        .known
+                        .as_ref()
+                        .is_some_and(|k| k.continued_by(job.system.as_deref(), &job.history))
+            };
+            if job.conversation_id.is_none() && !carries_on(tab, &job) {
+                // A conversation this tab had before (another of the client's chats)?
+                if let Some(cid) = tab.recent_conversation(job.system.as_deref(), &job.history) {
+                    log::info!(
+                        "API request {} goes back to conversation {cid} in tab {}",
+                        job.id,
+                        tab.key
+                    );
+                    job.conversation_id = Some(cid);
+                }
+            }
             if let Some(cid) = job.conversation_id.clone() {
                 if tab.conversation.as_deref() != Some(cid.as_str()) {
+                    tab.set_aside();
                     tab.tab.open_conversation(&cid);
                     tab.state = State::Opening {
                         id: cid,
@@ -700,12 +813,14 @@ fn start_next(tab: &mut ApiTab, next_request: &mut u64) {
                     return;
                 }
             }
-            let continues = job.conversation_id.is_some()
-                || (!job.history.is_empty()
-                    && tab.conversation.is_some()
-                    && tab.known.as_ref().is_some_and(|k| {
-                        k.system == job.system && k.transcript == job.history
-                    }));
+            let continues = job.conversation_id.is_some() || carries_on(tab, &job);
+            log::info!(
+                "API request {} in tab {}: {} earlier turns, {}",
+                job.id,
+                tab.key,
+                job.history.len(),
+                if continues { "continuing its chat" } else { "starting a new chat" }
+            );
             let prompt = if continues {
                 job.latest.clone()
             } else {
@@ -721,8 +836,8 @@ fn start_next(tab: &mut ApiTab, next_request: &mut u64) {
                 })
                 .collect();
             if !continues {
+                tab.set_aside();
                 tab.conversation = None;
-                tab.known = None;
             } else if let Some(cid) = &tab.conversation {
                 let _ = job.events.send(JobEvent::Conversation(cid.clone()));
             }
@@ -836,6 +951,7 @@ fn finish(tab: &mut ApiTab, error: Option<String>, main: &flume::Sender<MainOp>)
                 text: answer,
             });
             tab.known = Some(Known {
+                conversation: tab.conversation.clone(),
                 system: job.system,
                 transcript,
             });
@@ -879,6 +995,7 @@ mod tests {
             conversation,
             known,
             busy,
+            free: session.is_none(),
             last_used: Instant::now(),
         }
     }
@@ -910,21 +1027,74 @@ mod tests {
     fn follow_ups_continue_in_the_same_tab() {
         let history = vec![turn(Role::User, "hi"), turn(Role::Assistant, "Hello!")];
         let known = Known {
+            conversation: None,
             system: None,
             transcript: history.clone(),
         };
         let tabs = [view(None, Some("c0"), None, false), view(None, Some("c1"), Some(&known), true)];
         assert_eq!(choose(&tabs, &wants(None, None, &history), 3), Choice::Existing(1));
-        // A brand-new conversation gets a new tab.
-        assert_eq!(choose(&tabs, &wants(None, None, &[]), 3), Choice::New);
-        // ...or, at the limit, takes over an idle one.
-        assert_eq!(choose(&tabs, &wants(None, None, &[]), 2), Choice::Reuse(0));
+        // A brand-new conversation takes over the idle tab instead of opening one.
+        assert_eq!(choose(&tabs, &wants(None, None, &[]), 3), Choice::Reuse(0));
+        // A new tab opens only when every tab is busy.
+        let busy = [view(None, Some("c1"), Some(&known), true)];
+        assert_eq!(choose(&busy, &wants(None, None, &[]), 3), Choice::New);
+    }
+
+    #[test]
+    fn follow_ups_match_despite_spacing() {
+        let known = Known {
+            conversation: None,
+            system: Some("Be brief.\n".into()),
+            transcript: vec![
+                turn(Role::User, "hi"),
+                turn(Role::Assistant, "Hello!\n\nHow can I help?\n"),
+            ],
+        };
+        let history = vec![turn(Role::User, "hi"), turn(Role::Assistant, "Hello!\nHow can I help?")];
+        assert!(known.continued_by(Some("Be brief."), &history));
+        assert!(!known.continued_by(None, &history));
+        assert!(!known.continued_by(Some("Be brief."), &history[..1]));
+    }
+
+    #[test]
+    fn idle_tabs_with_nothing_to_continue_are_reused_first() {
+        let known = Known {
+            conversation: None,
+            system: None,
+            transcript: vec![turn(Role::User, "hi"), turn(Role::Assistant, "Hello!")],
+        };
+        let tabs = [
+            view(None, Some("c0"), Some(&known), false),
+            view(None, None, None, false),
+            view(Some("s"), None, None, false),
+        ];
+        assert_eq!(choose(&tabs, &wants(None, None, &[]), 5), Choice::Reuse(1));
+        // A session's own tab isn't taken while under the limit.
+        let owned = [view(Some("s"), None, None, false)];
+        assert_eq!(choose(&owned, &wants(None, None, &[]), 5), Choice::New);
+    }
+
+    #[test]
+    fn each_program_keeps_its_own_tab() {
+        // Two VS Code windows (sessions keyed by their processes) and another app.
+        let tabs = [
+            view(Some("Code (pid 1)"), None, None, false),
+            view(Some("Code (pid 2)"), None, None, false),
+        ];
+        assert_eq!(choose(&tabs, &wants(Some("Code (pid 2)"), None, &[]), 5), Choice::Existing(1));
+        assert_eq!(choose(&tabs, &wants(Some("python (pid 3)"), None, &[]), 5), Choice::New);
+        // Once a program has exited, its idle tab is taken over instead.
+        let mut gone = view(Some("Code (pid 1)"), None, None, false);
+        gone.free = true;
+        let tabs = [gone, view(Some("Code (pid 2)"), None, None, false)];
+        assert_eq!(choose(&tabs, &wants(Some("python (pid 3)"), None, &[]), 5), Choice::Reuse(0));
     }
 
     #[test]
     fn conversation_ids_find_the_tab_on_them() {
-        let tabs = [view(None, Some("c0"), None, false), view(None, Some("c1"), None, false)];
+        let tabs = [view(None, Some("c0"), None, false), view(None, Some("c1"), None, true)];
         assert_eq!(choose(&tabs, &wants(None, Some("c1"), &[]), 3), Choice::Existing(1));
-        assert_eq!(choose(&tabs, &wants(None, Some("c9"), &[]), 3), Choice::New);
+        // Otherwise an idle tab opens the conversation.
+        assert_eq!(choose(&tabs, &wants(None, Some("c9"), &[]), 3), Choice::Reuse(0));
     }
 }

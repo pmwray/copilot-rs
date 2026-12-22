@@ -126,6 +126,7 @@ enum Command {
     },
     Eval(TabId, String),
     SetVisible(TabId, bool),
+    SetTitle(TabId, String),
     Navigate(TabId, String),
     Close(TabId),
     Shutdown,
@@ -243,6 +244,10 @@ impl Tab {
         let _ = self.proxy.send_event(Command::SetVisible(self.id, visible));
     }
 
+    pub fn set_title(&self, title: &str) {
+        let _ = self.proxy.send_event(Command::SetTitle(self.id, title.to_string()));
+    }
+
     pub fn close(&self) {
         let _ = self.proxy.send_event(Command::Close(self.id));
     }
@@ -357,6 +362,11 @@ fn run_host(proxy_tx: flume::Sender<EventLoopProxy<Command>>) -> Result<()> {
                     if visible {
                         page.window.set_focus();
                     }
+                }
+            }
+            Event::UserEvent(Command::SetTitle(id, title)) => {
+                if let Some(page) = pages.get(&id) {
+                    page.window.set_title(&title);
                 }
             }
             Event::UserEvent(Command::Navigate(id, url)) => {

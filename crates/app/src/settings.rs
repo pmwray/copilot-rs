@@ -1,0 +1,71 @@
+//! The app's saved settings: `settings.json` in the app's data folder.
+
+use serde_json::{Value, json};
+
+fn path() -> std::path::PathBuf {
+    webview::app_data_dir().join("settings.json")
+}
+
+fn load() -> Value {
+    std::fs::read_to_string(path())
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
+}
+
+/// A saved value, if there is one.
+pub fn get(key: &str) -> Option<Value> {
+    load().get(key).cloned()
+}
+
+/// Save one value, keeping the rest of the file.
+pub fn set(key: &str, value: Value) {
+    let mut settings = load();
+    settings[key] = value;
+    let path = path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let text = serde_json::to_string_pretty(&settings).unwrap_or_default();
+    if let Err(error) = std::fs::write(&path, text) {
+        log::warn!("couldn't save settings: {error}");
+    }
+}
+
+/// The API port: `COPILOT_API_PORT` for this run, else the saved one, else 4141.
+pub fn api_port() -> u16 {
+    api::ServerConfig::port_from_env()
+        .or_else(|| saved_api_port())
+        .unwrap_or(api::DEFAULT_PORT)
+}
+
+pub fn saved_api_port() -> Option<u16> {
+    get("api_port")?.as_u64()?.try_into().ok()
+}
+
+pub fn save_api_port(port: u16) {
+    set("api_port", json!(port));
+}
+
+/// Parse a port typed by the user.
+pub fn parse_port(text: &str) -> Result<u16, String> {
+    match text.trim().parse::<u32>() {
+        Ok(port) if (1024..=65535).contains(&port) => Ok(port as u16),
+        Ok(_) => Err("Use a port from 1024 to 65535.".into()),
+        Err(_) => Err("The port must be a number, e.g. 4141.".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ports_are_checked() {
+        assert_eq!(parse_port(" 4141 "), Ok(4141));
+        assert!(parse_port("80").is_err());
+        assert!(parse_port("70000").is_err());
+        assert!(parse_port("abc").is_err());
+    }
+}

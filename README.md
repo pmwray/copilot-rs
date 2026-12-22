@@ -55,6 +55,33 @@ Useful environment variables:
 | `RUST_LOG=debug` | Log every page event |
 | `COPILOT_DUMP_FRAMES=1` | Log raw ChatHub frames (handy when the protocol changes) |
 
+### Building with Docker
+
+The `Dockerfile` cross-compiles the Windows release build on Linux with
+[cargo-xwin](https://github.com/rust-cross/cargo-xwin), so no Windows machine is
+needed:
+
+```powershell
+docker build --output type=local,dest=dist .
+```
+
+That leaves `dist\copilot.exe`. cargo-xwin downloads the MSVC CRT and Windows SDK
+libraries, which come under Microsoft's licence terms. GPUI compiles its Direct3D
+shaders with `fxc.exe`, which only runs on Windows, so the compiled shaders are kept
+in `build/shaders`. After changing the gpui version, refresh them on Windows with
+`build\update-shaders.ps1`.
+
+### Releases
+
+`.github/workflows/release.yml` runs the Docker build on every push and pull request,
+and keeps `copilot-windows-x64.zip` as a build artifact. Pushing a version tag
+publishes it as a GitHub release:
+
+```powershell
+git tag v0.1.0
+git push origin v0.1.0
+```
+
 ## OpenAI-compatible API
 
 While the app runs it serves a local API so other programs can use Copilot with any
@@ -86,20 +113,27 @@ for chunk in client.chat.completions.create(
 
 How requests map onto Copilot:
 
-* **Each API session gets its own hidden copilot.com tab**, and tabs run in parallel
-  (each one runs a request at a time). All tabs share one sign-in. A request goes to:
+* **Each program gets its own hidden copilot.com tab**, and tabs run in parallel
+  (each one runs a request at a time). All tabs share one sign-in. The API only
+  listens on this computer, so it can tell which process sent a request: each app,
+  and each VS Code window (Continue runs in that window's extension host), gets a tab
+  of its own with nothing to configure. A request goes to:
   1. the tab for its **session key**, sent as an `X-Session-Id` header or a
-     `session_id` field, when there is one;
+     `session_id` field; without one, the program that sent it is the session;
   2. otherwise, when it names a **conversation** (`X-Conversation-Id` header or
      `conversation_id` field), the tab on that conversation, opening it if needed;
-  3. otherwise, a tab whose last exchange its earlier messages repeat (ordinary
-     OpenAI clients resend the whole history), which **continues that chat** and
-     sends only the new message;
-  4. otherwise, a **new tab** and a new chat, with system messages and earlier turns
-     folded into the first prompt.
+  3. otherwise, a tab whose last exchange its earlier messages repeat.
+
+  Within its tab, a request whose earlier messages repeat the tab's last exchange
+  (ordinary OpenAI clients resend the whole history) **continues that chat** and sends
+  only the new message. One that carries on an earlier chat of the tab (another
+  Continue thread, say) reopens that conversation. Anything else starts a new chat
+  there, with system messages and earlier turns folded into the first prompt.
+* A new tab opens only when no idle tab is free to reuse: tabs nobody owns, and tabs
+  whose program has exited, are taken over first.
 * Responses carry the Copilot `conversation_id` (in every stream chunk once known, and
   in the JSON reply), so a client can continue a chat later or rename and delete it.
-* At most `COPILOT_API_TABS` tabs are open (default 3); past that, an idle tab is
+* At most `COPILOT_API_TABS` tabs are open (default 4); past that, an idle tab is
   taken over, or the request waits. Tabs close after `COPILOT_API_IDLE_MINUTES` idle
   (default 10).
 * **Expired sessions are retried quietly.** If a send fails, the turn errors before any
@@ -112,7 +146,8 @@ How requests map onto Copilot:
   reported as 0.
 * If Copilot shows a "verify you are human" check, that tab's window pops up and the
   request waits until you tick it.
-* **Watching the API tabs:** the sidebar lists each open API tab with its session, what
+* **Watching the API tabs:** the sidebar lists each open API tab with its owner (such
+  as `Code (pid 1234)`, or the session key), what
   it is doing (signing in, waiting for Copilot, answering, idle…) and its conversation.
   Its **Show** button opens that tab's real copilot.com page in a window, so you can
   see exactly what Copilot is doing; **Hide** (or closing the window) puts it back.
@@ -137,11 +172,16 @@ autocomplete, and Copilot can't call Continue's tools.
 
 | Variable | Effect |
 | --- | --- |
-| `COPILOT_API_PORT` | Port to listen on (default `4141`) |
+| `COPILOT_API_PORT` | Port for this run, overriding the one saved in Settings |
 | `COPILOT_API_KEY` | Require `Authorization: Bearer <key>` |
 | `COPILOT_API=0` | Don't start the API |
-| `COPILOT_API_TABS` | Most API tabs open at once (default `3`) |
+| `COPILOT_API_TABS` | Most API tabs open at once (default `4`) |
 | `COPILOT_API_IDLE_MINUTES` | Close an idle API tab after this long (default `10`) |
+
+The port is set in **Settings**: the cog at the top of the sidebar, then *Settings…*
+(default 4141). Saving moves the running server to the new port straight away and
+remembers it in `settings.json`. The new port is opened before the old one closes, so
+a port that's in use leaves the server where it was.
 
 ## Sign-in and storage
 
@@ -156,8 +196,9 @@ you for something. On exit the pages are closed cleanly so WebView2 saves its co
 ## Themes
 
 The default theme is **Slate** (slate grey, white text, orange accent); **Slate Light**
-and gpui-component's defaults are built in too. The sidebar's *Theme* button cycles
-through them and remembers the choice; `COPILOT_THEME=<name>` overrides it for a run.
+and gpui-component's defaults are built in too. Pick one from the *Theme* submenu of
+the cog menu at the top of the sidebar (which also has *Show web page* and *Reload
+session*); the choice is remembered; `COPILOT_THEME=<name>` overrides it for a run.
 Drop gpui-component theme files (see `copilot-slate.json` in the themes folder for the
 format) into `%LOCALAPPDATA%\copilot-rs\copilot\data\themes` to add your own: they load
 live.
@@ -166,7 +207,8 @@ live.
 
 The app icon (slate tile, orange chat bubble, white sparkle) is drawn in
 `crates/app/assets/icon.svg`; `icon.ico` is built from it and embedded as icon
-resource 1 by `crates/app/build.rs`, which the window, the taskbar and Explorer use.
+resource 1 (with version info, from `crates/app/assets/app.rc`) by
+`crates/app/build.rs`, which the window, the taskbar and Explorer use.
 The copilot.com page windows use the same icon.
 
 ## Status

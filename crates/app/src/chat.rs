@@ -20,7 +20,17 @@ use gpui_component::{
 use protocol::{ChatEvent, TurnAssembler};
 use webview::{Attachment, COPILOT_URL, HistoryItem, PageEvent, Tab};
 
+use crate::api_server::ApiServer;
 use crate::api_tabs::{Control, MainOp, TabSummary};
+
+mod settings_page;
+
+/// The API side of the window: its server, plus the tab manager's channels.
+pub struct Api {
+    pub server: ApiServer,
+    pub main_ops: flume::Receiver<MainOp>,
+    pub control: flume::Sender<Control>,
+}
 use crate::attachments::{PendingAttachment, human_size};
 
 /// How often an idle window touches the web session so it stays fresh.
@@ -107,12 +117,18 @@ pub struct ChatView {
 
     attachments: Vec<PendingAttachment>,
 
-    /// Where the API listens, or why it isn't running.
-    api_status: SharedString,
+    /// The API server, unless it is turned off.
+    api_server: Option<ApiServer>,
     /// What the API tabs are doing.
     api_tabs_status: SharedString,
     api_tabs: Vec<TabSummary>,
     api_control: Option<flume::Sender<Control>>,
+
+    /// The settings page is showing in place of the chat.
+    settings_open: bool,
+    port_input: Entity<InputState>,
+    /// Outcome of the last settings change: (worked, message).
+    settings_note: Option<(bool, SharedString)>,
 
     _subscriptions: Vec<Subscription>,
     _rename_subscription: Option<Subscription>,
@@ -127,9 +143,7 @@ impl ChatView {
     pub fn new(
         page: Tab,
         page_events: flume::Receiver<PageEvent>,
-        main_ops: Option<flume::Receiver<MainOp>>,
-        api_control: Option<flume::Sender<Control>>,
-        api_status: SharedString,
+        api: Option<Api>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -161,6 +175,15 @@ impl ChatView {
             }
         });
 
+        let (api_server, main_ops, api_control) = match api {
+            Some(api) => (Some(api.server), Some(api.main_ops), Some(api.control)),
+            None => (None, None, None),
+        };
+        let port_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(crate::settings::api_port().to_string())
+                .placeholder("4141")
+        });
         let main_ops = main_ops.map(|ops| {
             cx.spawn(async move |this, cx| {
                 while let Ok(op) = ops.recv_async().await {
@@ -211,10 +234,13 @@ impl ChatView {
             pending_nav: HashMap::new(),
             next_nav: 1,
             attachments: Vec::new(),
-            api_status,
+            api_server,
             api_tabs_status: SharedString::default(),
             api_tabs: Vec::new(),
             api_control,
+            settings_open: false,
+            port_input,
+            settings_note: None,
             _subscriptions: subscriptions,
             _rename_subscription: None,
             _event_pump: event_pump,
@@ -972,10 +998,14 @@ impl ChatView {
             )
             .vertical_scrollbar(&self.history_scroll);
 
+        let api_status = match &self.api_server {
+            Some(server) => server.status(),
+            None => "API off".to_string(),
+        };
         let api_line: SharedString = if self.api_tabs_status.is_empty() {
-            self.api_status.clone()
+            api_status.into()
         } else {
-            format!("{}\n{}", self.api_status, self.api_tabs_status).into()
+            format!("{api_status}\n{}", self.api_tabs_status).into()
         };
 
         v_flex()
@@ -992,7 +1022,14 @@ impl ChatView {
                     .gap_2()
                     .items_center()
                     .child(div().size(px(10.)).rounded_full().bg(theme.primary))
-                    .child(div().text_lg().font_weight(gpui::FontWeight::SEMIBOLD).child("Copilot")),
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Copilot"),
+                    )
+                    .child(self.render_settings_menu(cx)),
             )
             .child(
                 h_flex()
@@ -1037,40 +1074,6 @@ impl ChatView {
                     ),
             )
             .child(history)
-            .child(
-                Button::new("theme")
-                    .ghost()
-                    .label(format!("Theme: {}", crate::theme::current(cx)))
-                    .tooltip("Switch theme")
-                    .on_click(cx.listener(|_, _, _, cx| {
-                        crate::theme::cycle(cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("toggle-page")
-                    .ghost()
-                    .label(if self.page_visible {
-                        "Hide web page"
-                    } else {
-                        "Show web page"
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let visible = !this.page_visible;
-                        this.set_page_visible(visible);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("reload")
-                    .ghost()
-                    .label("Reload session")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.connection = Connection::Starting;
-                        this.page.reload();
-                        cx.notify();
-                    })),
-            )
     }
 
     /// One API tab in the sidebar: what it is doing, and a button to look at its page.
@@ -1308,8 +1311,8 @@ impl Render for ChatView {
                     .min_w_0()
                     .h_full()
                     .overflow_hidden()
-                    .child(transcript)
-                    .child(composer),
+                    .when(self.settings_open, |this| this.child(self.render_settings_page(cx)))
+                    .when(!self.settings_open, |this| this.child(transcript).child(composer)),
             )
     }
 }

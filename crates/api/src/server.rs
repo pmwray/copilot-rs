@@ -6,8 +6,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
 use axum::{
-    Json, Router,
-    extract::{Path, State},
+    Extension, Json, Router,
+    extract::{ConnectInfo, Path, State},
     http::{HeaderMap, StatusCode, header},
     response::{
         IntoResponse, Response,
@@ -29,6 +29,8 @@ const TURN_TIMEOUT: Duration = Duration::from_secs(600);
 /// Longest we wait for a conversation list/read/rename/delete.
 const OP_TIMEOUT: Duration = Duration::from_secs(90);
 
+pub const DEFAULT_PORT: u16 = 4141;
+
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     pub addr: SocketAddr,
@@ -37,17 +39,17 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
-    /// `COPILOT_API_PORT` (default 4141), `COPILOT_API_KEY` (optional).
-    /// Always binds to loopback.
-    pub fn from_env() -> Self {
-        let port = std::env::var("COPILOT_API_PORT")
-            .ok()
-            .and_then(|p| p.parse().ok())
-            .unwrap_or(4141);
+    /// Loopback on `port`, with `COPILOT_API_KEY` as the key if set.
+    pub fn on_port(port: u16) -> Self {
         Self {
             addr: SocketAddr::from(([127, 0, 0, 1], port)),
             api_key: std::env::var("COPILOT_API_KEY").ok().filter(|k| !k.is_empty()),
         }
+    }
+
+    /// `COPILOT_API_PORT` if set and valid.
+    pub fn port_from_env() -> Option<u16> {
+        std::env::var("COPILOT_API_PORT").ok()?.trim().parse().ok()
     }
 }
 
@@ -55,12 +57,37 @@ impl ServerConfig {
 struct AppState {
     calls: flume::Sender<ApiCall>,
     api_key: Option<String>,
+    port: u16,
 }
 
-/// Start the server on a background thread. Returns the receiver of calls.
+/// A running server. Dropping it (or calling [`ServerHandle::stop`]) stops it.
+pub struct ServerHandle {
+    pub config: ServerConfig,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl ServerHandle {
+    pub fn stop(mut self) {
+        self.stop_now();
+    }
+
+    fn stop_now(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+            log::info!("API on http://{}/v1 stopped", self.config.addr);
+        }
+    }
+}
+
+impl Drop for ServerHandle {
+    fn drop(&mut self) {
+        self.stop_now();
+    }
+}
+
+/// Start the server on a background thread; it hands requests to `calls`.
 /// The bind happens before returning, so a port clash is reported to the caller.
-pub fn spawn(config: ServerConfig) -> Result<flume::Receiver<ApiCall>> {
-    let (calls_tx, calls_rx) = flume::unbounded();
+pub fn spawn(config: ServerConfig, calls: flume::Sender<ApiCall>) -> Result<ServerHandle> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("copilot-api")
@@ -69,23 +96,34 @@ pub fn spawn(config: ServerConfig) -> Result<flume::Receiver<ApiCall>> {
         .context("starting API runtime")?;
     let listener = runtime
         .block_on(tokio::net::TcpListener::bind(config.addr))
-        .with_context(|| format!("binding {}", config.addr))?;
+        .with_context(|| format!("port {} is in use or not allowed", config.addr.port()))?;
     let app = router(AppState {
-        calls: calls_tx,
-        api_key: config.api_key,
+        calls,
+        api_key: config.api_key.clone(),
+        port: config.addr.port(),
     });
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     std::thread::Builder::new()
         .name("copilot-api".into())
         .spawn(move || {
             runtime.block_on(async move {
-                if let Err(error) = axum::serve(listener, app).await {
+                let service = app.into_make_service_with_connect_info::<SocketAddr>();
+                let served = axum::serve(listener, service).with_graceful_shutdown(async {
+                    let _ = stop_rx.await;
+                });
+                if let Err(error) = served.await {
                     log::error!("API server stopped: {error}");
                 }
             });
+            // Don't wait for streams still open to a stopped server.
+            runtime.shutdown_background();
         })
         .context("spawning API thread")?;
     log::info!("OpenAI-compatible API on http://{}/v1", config.addr);
-    Ok(calls_rx)
+    Ok(ServerHandle {
+        config,
+        stop: Some(stop_tx),
+    })
 }
 
 fn router(state: AppState) -> Router {
@@ -166,6 +204,7 @@ async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
 
 async fn chat_completions(
     State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -203,9 +242,20 @@ async fn chat_completions(
         .conversation_id
         .clone()
         .or_else(|| header("x-conversation-id"));
+    let client = match (&session, peer) {
+        (None, Some(Extension(ConnectInfo(peer)))) => {
+            let port = state.port;
+            tokio::task::spawn_blocking(move || crate::client::identify(peer, port))
+                .await
+                .ok()
+                .flatten()
+        }
+        _ => None,
+    };
     let job = ApiJob {
         id: id.clone(),
         session,
+        client,
         conversation_id: conversation_id.clone(),
         system: parsed.system,
         history: parsed.history,
@@ -475,11 +525,14 @@ mod tests {
             addr,
             api_key: api_key.map(str::to_string),
         };
+        let (calls, jobs) = flume::unbounded();
         // `spawn` builds its own runtime, so call it from outside the test's runtime.
-        let jobs = std::thread::spawn(move || spawn(config))
+        let handle = std::thread::spawn(move || spawn(config, calls))
             .join()
             .unwrap()
             .unwrap();
+        // Keep the server up for the rest of the test process.
+        std::mem::forget(handle);
         std::thread::spawn(move || {
             let mut chats = vec![ConversationInfo {
                 id: "c1".into(),
@@ -647,6 +700,26 @@ mod tests {
         let (status, body) = request(addr, "DELETE", "/v1/conversations/c1", "", None).await;
         assert_eq!(status, 404);
         assert!(body.contains("invalid_request_error"));
+    }
+
+    #[test]
+    fn stopping_frees_the_port() {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        let config = ServerConfig { addr, api_key: None };
+        let (calls, _jobs) = flume::unbounded();
+        let first = spawn(config.clone(), calls.clone()).unwrap();
+        assert!(spawn(config.clone(), calls.clone()).is_err(), "port should be taken");
+        first.stop();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match spawn(config.clone(), calls.clone()) {
+                Ok(_second) => break,
+                Err(e) if std::time::Instant::now() > deadline => panic!("port not freed: {e:#}"),
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
     }
 
     #[tokio::test]
