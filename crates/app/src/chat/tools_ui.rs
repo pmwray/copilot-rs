@@ -22,6 +22,9 @@ use crate::tools::{ToolOutput, Toolbox};
 const MAX_ROUNDS: u32 = 20;
 /// The line between the tool instructions and what you typed.
 const USER_MARKER: &str = "\n---\n\nThe user's message:\n\n";
+/// Between your first message and the tool instructions that follow it.
+const TOOLS_MARKER: &str = "\n\n---\n\n";
+const INSTRUCTIONS_START: &str = "You are working with an agent";
 /// Most characters of a tool's output shown in its card.
 const SHOWN_OUTPUT: usize = 4_000;
 
@@ -126,15 +129,20 @@ impl ChatView {
         }
         let instructions = tools::instructions(&toolbox.specs(), &ToolChoice::Auto);
         self.tools_announced = true;
-        format!("{instructions}{USER_MARKER}{text}")
+        // Your message first: Copilot names the conversation after how it starts.
+        format!("{text}{TOOLS_MARKER}{instructions}")
     }
 
     /// A message you sent, as it should read: without the tool instructions.
     pub(super) fn shown_user_text(text: &SharedString) -> SharedString {
-        match text.find(USER_MARKER) {
-            Some(at) if text.starts_with("You are working with an agent") => {
-                text[at + USER_MARKER.len()..].to_string().into()
+        if let Some(at) = text.find(TOOLS_MARKER) {
+            if text[at + TOOLS_MARKER.len()..].starts_with(INSTRUCTIONS_START) {
+                return text[..at].to_string().into();
             }
+        }
+        // Sent by version 0.3.0, which put the instructions first.
+        match text.find(USER_MARKER) {
+            Some(at) if text.starts_with(INSTRUCTIONS_START) => text[at + USER_MARKER.len()..].to_string().into(),
             _ => text.clone(),
         }
     }
@@ -439,5 +447,20 @@ impl ChatView {
             .tooltip("Let Copilot use tools on this PC (scripts, files, MCP servers). Each call asks first.")
             .disabled(self.streaming)
             .on_click(cx.listener(|this, _, _, cx| this.toggle_tools(cx)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn your_message_shows_without_the_instructions() {
+        let new = SharedString::from(format!("Count the files{TOOLS_MARKER}{INSTRUCTIONS_START} that runs tools..."));
+        assert_eq!(ChatView::shown_user_text(&new).as_ref(), "Count the files");
+        let old = SharedString::from(format!("{INSTRUCTIONS_START} that runs tools...{USER_MARKER}Count the files"));
+        assert_eq!(ChatView::shown_user_text(&old).as_ref(), "Count the files");
+        let plain = SharedString::from(format!("a{TOOLS_MARKER}b"));
+        assert_eq!(ChatView::shown_user_text(&plain), plain);
     }
 }

@@ -167,6 +167,8 @@ fn run_script(args: &Value, workspace: &Path) -> Result<String, String> {
     let mut command = match shell.as_str() {
         "powershell" | "pwsh" | "ps" => {
             // As UTF-16 base64: no quoting or script-file policy to trip over.
+            // Progress bars would only reach the error stream as CLIXML noise.
+            let script = format!("$ProgressPreference = 'SilentlyContinue'\n{script}");
             let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
             let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, utf16);
             let mut command = Command::new("powershell.exe");
@@ -219,6 +221,51 @@ fn find_bash() -> Option<PathBuf> {
         .or_else(|| super::find_program("bash"))
 }
 
+/// PowerShell run with `-EncodedCommand` writes its error stream as CLIXML
+/// (`#< CLIXML` then `<Objs>`, progress records included). Keep only the error
+/// text; anything else passes through unchanged.
+fn clixml_to_text(stderr: &str) -> String {
+    // Text written straight to the error stream comes before the block.
+    let Some(marker) = stderr.find("#< CLIXML") else {
+        return stderr.to_string();
+    };
+    let mut out = String::new();
+    let mut rest = &stderr[marker + "#< CLIXML".len()..];
+    while let Some(start) = rest.find("<S S=\"Error\">") {
+        let after = &rest[start + "<S S=\"Error\">".len()..];
+        let Some(end) = after.find("</S>") else { break };
+        out.push_str(&after[..end]);
+        rest = &after[end + 4..];
+    }
+    // XML escapes, then PowerShell's _xHHHH_ ones (such as _x000D__x000A_ for a line break).
+    let out = out
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&");
+    let mut text = String::new();
+    let mut chars = out.as_str();
+    while let Some(at) = chars.find("_x") {
+        text.push_str(&chars[..at]);
+        let code = chars.get(at + 2..at + 6).filter(|_| chars.get(at + 6..at + 7) == Some("_"));
+        match code.and_then(|hex| u32::from_str_radix(hex, 16).ok()).and_then(char::from_u32) {
+            Some(ch) => {
+                if ch != '\r' {
+                    text.push(ch);
+                }
+                chars = &chars[at + 7..];
+            }
+            None => {
+                text.push_str("_x");
+                chars = &chars[at + 2..];
+            }
+        }
+    }
+    text.push_str(chars);
+    format!("{}{text}", &stderr[..marker])
+}
+
 /// Run a program, wait at most `timeout`, and report its exit code and output.
 pub fn run_process(mut command: Command, timeout: Duration) -> Result<String, String> {
     #[cfg(windows)]
@@ -256,7 +303,7 @@ pub fn run_process(mut command: Command, timeout: Duration) -> Result<String, St
         }
     };
     let stdout = stdout.join().unwrap_or_default();
-    let stderr = stderr.join().unwrap_or_default();
+    let stderr = clixml_to_text(&stderr.join().unwrap_or_default());
     let mut out = match status {
         Some(status) => format!("exit code {}", status.code().map_or("none".into(), |c| c.to_string())),
         None => format!("stopped after {} seconds (timed out)", timeout.as_secs()),
@@ -533,6 +580,29 @@ mod tests {
         let out = run("run_script", &json!({"shell": "powershell", "script": "Start-Sleep 5", "timeout_seconds": 1}), &dir);
         assert!(!out.ok && out.text.contains("timed out"), "{}", out.text);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn powershell_errors_come_back_as_text() {
+        let dir = temp_dir();
+        let out = run(
+            "run_script",
+            &json!({"shell": "powershell", "script": "Write-Progress -Activity busy -Status x\nWrite-Output fine\n[Console]::Error.WriteLine('plain err')\nWrite-Error 'it broke'"}),
+            &dir,
+        );
+        assert!(out.text.contains("fine"), "{}", out.text);
+        assert!(out.text.contains("plain err"), "{}", out.text);
+        assert!(out.text.contains("it broke"), "{}", out.text);
+        assert!(!out.text.contains("CLIXML") && !out.text.contains("<Objs"), "{}", out.text);
+    }
+
+    #[test]
+    fn clixml_is_decoded() {
+        let raw = "#< CLIXML\r\n<Objs Version=\"1.1.0.1\" xmlns=\"x\"><Obj S=\"progress\" RefId=\"0\"><TN RefId=\"0\"><T>System.Management.Automation.PSCustomObject</T></TN></Obj><S S=\"Error\">it &amp; broke_x000D__x000A_</S><S S=\"Error\">line 2_x000D__x000A_</S></Objs>";
+        assert_eq!(clixml_to_text(raw), "it & broke\nline 2\n");
+        assert_eq!(clixml_to_text("plain error\n"), "plain error\n");
+        assert_eq!(clixml_to_text("first\n#< CLIXML\n<Objs><S S=\"Error\">second</S></Objs>"), "first\nsecond");
+        assert_eq!(clixml_to_text("#< CLIXML\n<Objs><S S=\"Error\">a_xZZ_b</S></Objs>"), "a_xZZ_b");
     }
 
     #[test]
