@@ -207,6 +207,7 @@
   };
 
   let lastReady = null;
+  let historyLoaded = false;
   let lastChallenge = null;
   let lastSignedOut = null;
   const check = () => {
@@ -214,6 +215,12 @@
     if (ready !== lastReady) {
       lastReady = ready;
       post({ kind: "ready", ready });
+      // A freshly loaded page has the list built into its HTML, which can't be
+      // tapped: ask for it once the page is up (and so signed in).
+      if (ready && !historyLoaded) {
+        historyLoaded = true;
+        setTimeout(() => loadHistory(), 500);
+      }
     }
     const challenge = challengeVisible();
     if (challenge !== lastChallenge) {
@@ -331,8 +338,38 @@
   };
   const reportHistory = (text, partial) => {
     try {
-      const decoded = decodeSeroval(JSON.parse(text));
-      const list = findKey(decoded, "conversationPageHistoryList");
+      reportHistoryList(findKey(decodeSeroval(JSON.parse(text)), "conversationPageHistoryList"), partial);
+    } catch (error) {
+      post({ kind: "log", message: "history decode failed: " + error });
+    }
+  };
+  // Copilot now sends the list as plain JSON in its route data (GET /home with
+  // accept: application/json and x-route-id: root), under the GetSections query,
+  // and builds it into the HTML of a freshly loaded page.
+  const HISTORY_HEADERS = { accept: "application/json", "x-route-id": "root" };
+  const historyFromRouteData = (data) => {
+    const queries = (data && data.__queryState && data.__queryState.queries) || [];
+    for (const query of queries) {
+      const list = query && query.state && query.state.data && query.state.data.conversationPageHistoryList;
+      if (list) return list;
+    }
+    return findKey(data, "conversationPageHistoryList");
+  };
+  const loadHistory = async () => {
+    try {
+      const response = await nativeFetch(HOME_PATH, { headers: HISTORY_HEADERS, credentials: "include" });
+      if (!response.ok) throw new Error("answered " + response.status);
+      const list = historyFromRouteData(await response.json());
+      if (!list) throw new Error("no conversation list in the route data");
+      reportHistoryList(list, false);
+      return true;
+    } catch (error) {
+      post({ kind: "log", message: "history load failed: " + error });
+      return false;
+    }
+  };
+  const reportHistoryList = (list, partial) => {
+    try {
       const chats = list && Array.isArray(list.chats) ? list.chats : null;
       if (!chats) return;
       post({
@@ -380,6 +417,19 @@
           init: init ? { ...init, signal: undefined } : undefined,
         };
         reportUsage(response.clone());
+      }
+      // The page's own route-data requests carry the list too.
+      const accept = init && init.headers ? new Headers(init.headers).get("accept") : null;
+      if (url && !url.includes("/_serverFn/") && accept === "application/json" && response.ok) {
+        response
+          .clone()
+          .text()
+          .then((text) => {
+            if (!text.includes("conversationPageHistoryList")) return;
+            const list = historyFromRouteData(JSON.parse(text));
+            if (list) reportHistoryList(list, false);
+          })
+          .catch(() => {});
       }
       if (url && url.includes("/_serverFn/")) {
         response
@@ -1188,7 +1238,8 @@
     },
     async refreshHistory() {
       if (!lastHistoryRequest) {
-        post({ kind: "log", message: "no history request captured yet" });
+        // Current Copilot: ask for the route data that holds the list.
+        await loadHistory();
         return;
       }
       try {
