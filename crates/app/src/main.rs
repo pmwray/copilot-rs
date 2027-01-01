@@ -9,6 +9,7 @@ mod documents;
 mod settings;
 mod theme;
 mod tools;
+mod tray;
 mod usage;
 
 use std::time::Duration;
@@ -80,6 +81,7 @@ fn main() {
             .detach();
             cx.on_window_closed(move |cx, _| {
                 if cx.windows().is_empty() {
+                    tray::shutdown();
                     // Close the pages cleanly first so WebView2 saves cookies and storage.
                     shutdown_host.shutdown(Duration::from_secs(3));
                     cx.quit();
