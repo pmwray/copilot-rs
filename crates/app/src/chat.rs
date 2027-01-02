@@ -425,6 +425,16 @@ impl ChatView {
         window.resize(gpui::size(px(width), px(height)));
     }
 
+    /// The composer's placeholder: the long hint has no room in the floating window.
+    fn sync_composer_placeholder(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = if self.compact {
+            "Message Copilot"
+        } else {
+            "Message Copilot  (Enter to send, Shift+Enter for a new line)"
+        };
+        self.composer.update(cx, |state, cx| state.set_placeholder(text, window, cx));
+    }
+
     /// The X (or Alt+Space while it is showing): hide in the tray and keep running.
     pub(super) fn hide_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.remember_size(window);
@@ -448,6 +458,7 @@ impl ChatView {
         }
         self.hidden = false;
         window.activate_window();
+        self.sync_composer_placeholder(window, cx);
         cx.notify();
     }
 
@@ -462,6 +473,7 @@ impl ChatView {
         if let Some(hwnd) = window_hwnd(window) {
             crate::tray::set_topmost(hwnd, true);
         }
+        self.sync_composer_placeholder(window, cx);
         cx.notify();
     }
 
@@ -476,6 +488,7 @@ impl ChatView {
         if let Some(hwnd) = window_hwnd(window) {
             crate::tray::set_topmost(hwnd, false);
         }
+        self.sync_composer_placeholder(window, cx);
         cx.notify();
     }
 
@@ -1623,10 +1636,17 @@ impl ChatView {
             Vec::new()
         };
         let theme = cx.theme();
+        // A user bubble can be 560 px wide in the full window, but in the narrow
+        // floating window it has to stay a share of the width or it overflows left.
+        let user_max_width: gpui::Length = if self.compact {
+            gpui::relative(0.85).into()
+        } else {
+            px(560.).into()
+        };
         match message.role {
             Role::User => h_flex().w_full().justify_end().child(
                 v_flex()
-                    .max_w(px(560.))
+                    .max_w(user_max_width)
                     .gap_1()
                     .items_end()
                     .children(message.files.iter().map(|name| {
