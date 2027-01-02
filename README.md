@@ -342,6 +342,18 @@ Anything that looks like a token (JWTs, bearer values, secret-looking parameters
 fields) is removed. It still holds the text of messages sent while it records, so
 record a harmless test chat only, read it before sharing it, and turn it off after.
 
+## Tray and floating window
+
+On Windows the app keeps an icon in the tray (next to the clock). Closing the
+window hides it there and the app, and its API, keep running; click the icon for
+a small always-on-top floating chat, or right-click it and choose **Quit** to
+exit. **Float** (next to the cog) shrinks the full window to the floating one and
+**Expand** brings it back; both sizes are remembered.
+
+**Settings → Tray and floating window → Alt+Space** opens the floating window
+from any app. It is off by default, because while it is on Alt+Space no longer
+opens the window menu (move, size, close) in other apps.
+
 ## Themes
 
 The default theme is **Slate** (slate grey, white text, orange accent); **Slate Light**

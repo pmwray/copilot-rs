@@ -112,6 +112,48 @@ pub fn save_line_numbers(on: bool) {
     set("line_numbers", json!(on));
 }
 
+/// Alt+Space opens the floating window from anywhere. Off by default: while it
+/// is on, Alt+Space no longer opens the window menu in other apps.
+pub fn global_shortcut() -> bool {
+    get("global_shortcut").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+pub fn save_global_shortcut(on: bool) {
+    set("global_shortcut", json!(on));
+}
+
+/// A remembered window size in pixels, if it looks sane.
+fn window_size(key: &str) -> Option<(f32, f32)> {
+    let size = get(key)?;
+    let pair = size.as_array()?;
+    let width = pair.first()?.as_f64()? as f32;
+    let height = pair.get(1)?.as_f64()? as f32;
+    (width >= 300.0 && width <= 8000.0 && height >= 300.0 && height <= 8000.0)
+        .then_some((width, height))
+}
+
+fn save_window_size(key: &str, width: f32, height: f32) {
+    set(key, json!([width.round(), height.round()]));
+}
+
+/// Size of the floating (compact) window the last time it was used.
+pub fn compact_size() -> Option<(f32, f32)> {
+    window_size("compact_size")
+}
+
+pub fn save_compact_size(width: f32, height: f32) {
+    save_window_size("compact_size", width, height);
+}
+
+/// Size of the full window the last time it was used.
+pub fn full_size() -> Option<(f32, f32)> {
+    window_size("full_size")
+}
+
+pub fn save_full_size(width: f32, height: f32) {
+    save_window_size("full_size", width, height);
+}
+
 /// Parse a port typed by the user.
 pub fn parse_port(text: &str) -> Result<u16, String> {
     match text.trim().parse::<u32>() {

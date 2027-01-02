@@ -1034,10 +1034,12 @@ dependencies = [
  "imagesize",
  "log",
  "pdf-extract",
+ "raw-window-handle",
  "roxmltree",
  "serde",
  "serde_json",
  "uuid",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

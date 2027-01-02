@@ -42,6 +42,25 @@ use crate::attachments::{PendingAttachment, human_size};
 const KEEP_ALIVE: Duration = Duration::from_secs(10 * 60);
 /// How long a retry waits for the reloaded page.
 const RETRY_TIMEOUT: Duration = Duration::from_secs(90);
+/// The floating window's size until you resize it.
+const COMPACT_SIZE: (f32, f32) = (420.0, 600.0);
+/// The full window's size when coming back from the floating window.
+const FULL_SIZE: (f32, f32) = (1000.0, 760.0);
+
+/// The window's native handle on Windows, for the tray's show/hide/topmost calls.
+fn window_hwnd(window: &Window) -> Option<isize> {
+    #[cfg(windows)]
+    {
+        use raw_window_handle::RawWindowHandle;
+        if let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window) {
+            if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                return Some(win32.hwnd.get());
+            }
+        }
+    }
+    let _ = window;
+    None
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Role {
@@ -188,6 +207,12 @@ pub struct ChatView {
     /// Tools you chose "Always allow" for since they were loaded.
     extra_allowed: Vec<String>,
 
+    /// The small floating chat window (no sidebar, above other windows).
+    compact: bool,
+    /// The window is hidden in the tray.
+    hidden: bool,
+
+    _tray: Task<()>,
     _subscriptions: Vec<Subscription>,
     _rename_subscription: Option<Subscription>,
     _event_pump: Task<()>,
@@ -267,6 +292,25 @@ impl ChatView {
             }
         });
 
+        let tray_rx = crate::tray::spawn(crate::settings::global_shortcut());
+        let tray_task = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(command) = tray_rx.recv_async().await {
+                if this
+                    .update_in(cx, |this, window, cx| this.on_tray(command, window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        // Closing the window hides it in the tray instead of quitting.
+        let close_view = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _ = close_view.update(cx, |this, cx| this.hide_to_tray(window, cx));
+            false
+        });
+
         let mut this = Self {
             page,
             composer,
@@ -324,6 +368,9 @@ impl ChatView {
             tool_nudged: false,
             tools_halted: false,
             extra_allowed: Vec::new(),
+            compact: false,
+            hidden: false,
+            _tray: tray_task,
             _subscriptions: subscriptions,
             _rename_subscription: None,
             _event_pump: event_pump,
@@ -357,6 +404,131 @@ impl ChatView {
     fn set_page_visible(&mut self, visible: bool) {
         self.page_visible = visible;
         self.page.set_visible(visible);
+    }
+
+    // ---- Tray and the floating window -------------------------------------------
+
+    /// Remember the window's size for the mode it is in, so it comes back the same.
+    fn remember_size(&self, window: &Window) {
+        let size = window.bounds().size;
+        let (width, height) = (size.width.as_f32(), size.height.as_f32());
+        if self.compact {
+            crate::settings::save_compact_size(width, height);
+        } else {
+            crate::settings::save_full_size(width, height);
+        }
+    }
+
+    /// Resize the window to a remembered size (or the default).
+    fn resize_to(window: &mut Window, size: Option<(f32, f32)>, default: (f32, f32)) {
+        let (width, height) = size.unwrap_or(default);
+        window.resize(gpui::size(px(width), px(height)));
+    }
+
+    /// The composer's placeholder: the long hint has no room in the floating window.
+    fn sync_composer_placeholder(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = if self.compact {
+            "Message Copilot"
+        } else {
+            "Message Copilot  (Enter to send, Shift+Enter for a new line)"
+        };
+        self.composer.update(cx, |state, cx| state.set_placeholder(text, window, cx));
+    }
+
+    /// Make a native window call once gpui has finished the current update.
+    /// Windows delivers the messages such a call causes (resize, activate, paint)
+    /// straight to gpui's window procedure, which can't take the app while an
+    /// update holds it ("RefCell already borrowed", and the frame or input is
+    /// dropped). A task runs from the main thread's loop, outside any update.
+    fn after_update(window: &mut Window, cx: &mut Context<Self>, call: impl FnOnce(isize) + 'static) {
+        let Some(hwnd) = window_hwnd(window) else { return };
+        cx.spawn(async move |_, _| call(hwnd)).detach();
+    }
+
+    /// The X (or Alt+Space while it is showing): hide in the tray and keep running.
+    pub(super) fn hide_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember_size(window);
+        self.hidden = true;
+        Self::after_update(window, cx, |hwnd| crate::tray::show_window(hwnd, false));
+        cx.notify();
+    }
+
+    /// The tray icon or Alt+Space: bring up the small floating window.
+    pub(super) fn show_floating(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.compact {
+            self.remember_size(window);
+            self.compact = true;
+        }
+        Self::resize_to(window, crate::settings::compact_size(), COMPACT_SIZE);
+        self.hidden = false;
+        // Show it, keep it on top, then give it focus: in that order, after this update.
+        if let Some(hwnd) = window_hwnd(window) {
+            cx.spawn_in(window, async move |_, cx| {
+                crate::tray::set_topmost(hwnd, true);
+                crate::tray::show_window(hwnd, true);
+                let _ = cx.update(|window, _| window.activate_window());
+            })
+            .detach();
+        }
+        self.sync_composer_placeholder(window, cx);
+        cx.notify();
+    }
+
+    /// The full window's Float button: shrink to the floating window.
+    pub(super) fn collapse_to_floating(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.compact {
+            return;
+        }
+        self.remember_size(window);
+        self.compact = true;
+        Self::resize_to(window, crate::settings::compact_size(), COMPACT_SIZE);
+        Self::after_update(window, cx, |hwnd| crate::tray::set_topmost(hwnd, true));
+        self.sync_composer_placeholder(window, cx);
+        cx.notify();
+    }
+
+    /// The floating window's Expand button: back to the full window.
+    pub(super) fn expand_to_full(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.compact {
+            return;
+        }
+        self.remember_size(window);
+        self.compact = false;
+        Self::resize_to(window, crate::settings::full_size(), FULL_SIZE);
+        Self::after_update(window, cx, |hwnd| crate::tray::set_topmost(hwnd, false));
+        self.sync_composer_placeholder(window, cx);
+        cx.notify();
+    }
+
+    /// A command from the tray icon or the global shortcut (Alt+Space).
+    fn on_tray(&mut self, command: crate::tray::TrayCommand, window: &mut Window, cx: &mut Context<Self>) {
+        match command {
+            crate::tray::TrayCommand::Toggle => {
+                if self.hidden {
+                    self.show_floating(window, cx);
+                } else if !self.compact {
+                    // Showing the full window: switch to the floating one instead.
+                    self.collapse_to_floating(window, cx);
+                    window.activate_window();
+                } else {
+                    self.hide_to_tray(window, cx);
+                }
+            }
+            crate::tray::TrayCommand::Show => {
+                if self.hidden {
+                    self.show_floating(window, cx);
+                } else {
+                    if !self.compact {
+                        self.collapse_to_floating(window, cx);
+                    }
+                    window.activate_window();
+                }
+            }
+            crate::tray::TrayCommand::Quit => {
+                self.remember_size(window);
+                window.remove_window();
+            }
+        }
     }
 
     // ---- Sending ---------------------------------------------------------------
@@ -1181,6 +1353,54 @@ impl ChatView {
             .into_any_element()
     }
 
+    /// The floating window's slim header: connection dot, title, Hide and Expand.
+    fn render_compact_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let color = match (self.connection, self.challenge) {
+            (_, true) => theme.warning,
+            (Connection::Ready, _) => theme.success,
+            (Connection::SignInNeeded, _) => theme.warning,
+            (Connection::Starting, _) => theme.muted_foreground,
+        };
+        h_flex()
+            .w_full()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .px_4()
+            .py_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(div().size(px(8.)).rounded_full().bg(color))
+            .child(
+                div()
+                    .flex_1()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("Copilot"),
+            )
+            .child(
+                Button::new("compact-hide")
+                    .ghost()
+                    .xsmall()
+                    .label("Hide")
+                    .tooltip(if crate::settings::global_shortcut() {
+                        "Hide to the tray (Alt+Space brings it back)"
+                    } else {
+                        "Hide to the tray (click the tray icon to bring it back)"
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| this.hide_to_tray(window, cx))),
+            )
+            .child(
+                Button::new("compact-expand")
+                    .ghost()
+                    .xsmall()
+                    .label("Expand")
+                    .tooltip("Switch to the full window")
+                    .on_click(cx.listener(|this, _, window, cx| this.expand_to_full(window, cx))),
+            )
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let (status, color) = match (self.connection, self.challenge) {
@@ -1263,6 +1483,18 @@ impl ChatView {
                             .text_lg()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child("Copilot"),
+                    )
+                    .child(
+                        Button::new("to-floating")
+                            .ghost()
+                            .xsmall()
+                            .label("Float")
+                            .tooltip(if crate::settings::global_shortcut() {
+                                "Switch to the small floating window (Alt+Space)"
+                            } else {
+                                "Switch to the small floating window"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| this.collapse_to_floating(window, cx))),
                     )
                     .child(self.render_settings_menu(cx)),
             )
@@ -1420,10 +1652,17 @@ impl ChatView {
             Vec::new()
         };
         let theme = cx.theme();
+        // A user bubble can be 560 px wide in the full window, but in the narrow
+        // floating window it has to stay a share of the width or it overflows left.
+        let user_max_width: gpui::Length = if self.compact {
+            gpui::relative(0.85).into()
+        } else {
+            px(560.).into()
+        };
         match message.role {
             Role::User => h_flex().w_full().justify_end().child(
                 v_flex()
-                    .max_w(px(560.))
+                    .max_w(user_max_width)
                     .gap_1()
                     .items_end()
                     .children(message.files.iter().map(|name| {
@@ -1521,6 +1760,7 @@ impl Render for ChatView {
                     .p_6()
                     // Leave room so the vertical scrollbar never covers text.
                     .pr_8()
+                    .when(self.compact, |this| this.p_4().pr_6())
                     .gap_4()
                     .when(messages.is_empty() && self.progress.is_none(), |this| {
                         this.size_full().items_center().justify_center().child(
@@ -1552,6 +1792,7 @@ impl Render for ChatView {
 
         let composer = v_flex()
             .p_4()
+            .when(self.compact, |this| this.p_3())
             .gap_2()
             .border_t_1()
             .border_color(theme.border)
@@ -1565,13 +1806,18 @@ impl Render for ChatView {
                     .child(
                         Button::new("attach")
                             .ghost()
+                            // Smaller only in the floating window, to match its tight row.
+                            .when(self.compact, |button| button.xsmall())
                             .label("Attach")
                             .tooltip("Attach files (or drop them on the window)")
                             .disabled(self.streaming)
                             .on_click(cx.listener(|this, _, _, cx| this.pick_attachments(cx))),
                     )
-                    .child(self.render_mode_picker(cx))
-                    .child(self.render_tools_toggle(cx))
+                    // The floating window is too narrow for the mode and tools pickers.
+                    .when(!self.compact, |this| {
+                        this.child(self.render_mode_picker(cx))
+                            .child(self.render_tools_toggle(cx))
+                    })
                     .child(div().flex_1().min_w_0().child(Textarea::new(&self.composer)))
                     .child(self.render_send_or_stop(cx)),
             );
@@ -1592,7 +1838,7 @@ impl Render for ChatView {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.add_attachments(paths.paths().to_vec(), cx)
             }))
-            .child(self.render_sidebar(cx))
+            .when(!self.compact, |this| this.child(self.render_sidebar(cx)))
             // min_w_0 stops wide content from stretching the column past the window,
             // which used to push the transcript's scrollbar off-screen.
             .child(
@@ -1601,6 +1847,7 @@ impl Render for ChatView {
                     .min_w_0()
                     .h_full()
                     .overflow_hidden()
+                    .when(self.compact, |this| this.child(self.render_compact_bar(cx)))
                     .when(self.settings_open, |this| this.child(self.render_settings_page(cx)))
                     .when(self.usage_open && !self.settings_open, |this| {
                         this.child(self.render_usage_page(cx))
@@ -1608,7 +1855,7 @@ impl Render for ChatView {
                     .when(!self.settings_open && !self.usage_open, |this| {
                         this.child(transcript).child(composer)
                     })
-                    .child(self.render_status_bar(cx)),
+                    .when(!self.compact, |this| this.child(self.render_status_bar(cx))),
             )
     }
 }
