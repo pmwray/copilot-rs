@@ -10,7 +10,7 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, h_flex,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, h_flex,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     scroll::{ScrollableElement as _, ScrollbarAxis},
@@ -159,6 +159,8 @@ pub struct ChatView {
     api_tabs: Vec<TabSummary>,
     api_control: Option<flume::Sender<Control>>,
 
+    /// The sidebar is showing (it can be hidden with the panel button on its header).
+    sidebar_open: bool,
     /// The settings page is showing in place of the chat.
     settings_open: bool,
     /// The usage page is showing in place of the chat.
@@ -341,6 +343,7 @@ impl ChatView {
             api_tabs_status: SharedString::default(),
             api_tabs: Vec::new(),
             api_control,
+            sidebar_open: true,
             settings_open: false,
             usage_open: false,
             mode: crate::settings::mode(),
@@ -1401,6 +1404,42 @@ impl ChatView {
             )
     }
 
+    /// Shown in place of the sidebar when it is hidden: a button to bring it back.
+    fn render_sidebar_closed_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        h_flex()
+            .w_full()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                Button::new("show-sidebar")
+                    .ghost()
+                    .small()
+                    .icon(Icon::empty().path(crate::assets::PANEL_LEFT_ICON))
+                    .tooltip("Show the sidebar")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sidebar_open = true;
+                        cx.notify();
+                    })),
+            )
+            .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child("Copilot"))
+            .child(div().flex_1())
+            .child(
+                Button::new("to-floating-bar")
+                    .ghost()
+                    .xsmall()
+                    .label("Float")
+                    .tooltip("Switch to the small floating window")
+                    .on_click(cx.listener(|this, _, window, cx| this.collapse_to_floating(window, cx))),
+            )
+            .child(self.render_settings_menu(cx))
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let (status, color) = match (self.connection, self.challenge) {
@@ -1495,6 +1534,17 @@ impl ChatView {
                                 "Switch to the small floating window"
                             })
                             .on_click(cx.listener(|this, _, window, cx| this.collapse_to_floating(window, cx))),
+                    )
+                    .child(
+                        Button::new("hide-sidebar")
+                            .ghost()
+                            .small()
+                            .icon(Icon::empty().path(crate::assets::PANEL_LEFT_ICON))
+                            .tooltip("Hide the sidebar")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sidebar_open = false;
+                                cx.notify();
+                            })),
                     )
                     .child(self.render_settings_menu(cx)),
             )
@@ -1838,7 +1888,9 @@ impl Render for ChatView {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 this.add_attachments(paths.paths().to_vec(), cx)
             }))
-            .when(!self.compact, |this| this.child(self.render_sidebar(cx)))
+            // The floating window never shows the sidebar; the full window does
+            // unless it has been hidden.
+            .when(!self.compact && self.sidebar_open, |this| this.child(self.render_sidebar(cx)))
             // min_w_0 stops wide content from stretching the column past the window,
             // which used to push the transcript's scrollbar off-screen.
             .child(
@@ -1848,6 +1900,9 @@ impl Render for ChatView {
                     .h_full()
                     .overflow_hidden()
                     .when(self.compact, |this| this.child(self.render_compact_bar(cx)))
+                    .when(!self.compact && !self.sidebar_open, |this| {
+                        this.child(self.render_sidebar_closed_bar(cx))
+                    })
                     .when(self.settings_open, |this| this.child(self.render_settings_page(cx)))
                     .when(self.usage_open && !self.settings_open, |this| {
                         this.child(self.render_usage_page(cx))
