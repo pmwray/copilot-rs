@@ -211,6 +211,7 @@ impl ChatView {
                             .into(),
                     )),
             )
+            .child(self.render_window_settings(cx))
             .child(self.render_tools_settings(cx))
     }
 
@@ -274,6 +275,44 @@ impl ChatView {
                         .text_sm()
                         .text_color(theme.warning)
                         .child("Restart the app for this to take effect."),
+                )
+            })
+    }
+
+    fn render_window_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let help = |text: SharedString| div().text_xs().text_color(theme.muted_foreground).child(text);
+        let taken = crate::tray::shortcut_state() == crate::tray::ShortcutState::Taken;
+        v_flex()
+            .gap_2()
+            .max_w(px(620.))
+            .child(div().text_lg().child("Tray and floating window"))
+            .child(help(
+                "Closing the window hides it in the tray (next to the clock); click the tray icon \
+                 for the small floating window, or right-click it to quit."
+                    .into(),
+            ))
+            .child(
+                Checkbox::new("global-shortcut")
+                    .label("Alt+Space opens the floating window from any app")
+                    .checked(crate::settings::global_shortcut())
+                    .on_click(|checked, window, _| {
+                        crate::settings::save_global_shortcut(*checked);
+                        crate::tray::set_shortcut(*checked);
+                        window.refresh();
+                    }),
+            )
+            .child(help(
+                "While this is on, Alt+Space no longer opens the window menu (move, size, close) \
+                 in other apps."
+                    .into(),
+            ))
+            .when(taken, |this| {
+                this.child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.danger)
+                        .child("Another program already uses Alt+Space (PowerToys Run, for example), so it isn't available."),
                 )
             })
     }

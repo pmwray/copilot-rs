@@ -292,7 +292,7 @@ impl ChatView {
             }
         });
 
-        let tray_rx = crate::tray::spawn();
+        let tray_rx = crate::tray::spawn(crate::settings::global_shortcut());
         let tray_task = cx.spawn_in(window, async move |this, cx| {
             while let Ok(command) = tray_rx.recv_async().await {
                 if this
@@ -435,13 +435,21 @@ impl ChatView {
         self.composer.update(cx, |state, cx| state.set_placeholder(text, window, cx));
     }
 
+    /// Make a native window call once gpui has finished the current update.
+    /// Windows delivers the messages such a call causes (resize, activate, paint)
+    /// straight to gpui's window procedure, which can't take the app while an
+    /// update holds it ("RefCell already borrowed", and the frame or input is
+    /// dropped). A task runs from the main thread's loop, outside any update.
+    fn after_update(window: &mut Window, cx: &mut Context<Self>, call: impl FnOnce(isize) + 'static) {
+        let Some(hwnd) = window_hwnd(window) else { return };
+        cx.spawn(async move |_, _| call(hwnd)).detach();
+    }
+
     /// The X (or Alt+Space while it is showing): hide in the tray and keep running.
     pub(super) fn hide_to_tray(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.remember_size(window);
         self.hidden = true;
-        if let Some(hwnd) = window_hwnd(window) {
-            crate::tray::show_window(hwnd, false);
-        }
+        Self::after_update(window, cx, |hwnd| crate::tray::show_window(hwnd, false));
         cx.notify();
     }
 
@@ -452,12 +460,16 @@ impl ChatView {
             self.compact = true;
         }
         Self::resize_to(window, crate::settings::compact_size(), COMPACT_SIZE);
-        if let Some(hwnd) = window_hwnd(window) {
-            crate::tray::set_topmost(hwnd, true);
-            crate::tray::show_window(hwnd, true);
-        }
         self.hidden = false;
-        window.activate_window();
+        // Show it, keep it on top, then give it focus: in that order, after this update.
+        if let Some(hwnd) = window_hwnd(window) {
+            cx.spawn_in(window, async move |_, cx| {
+                crate::tray::set_topmost(hwnd, true);
+                crate::tray::show_window(hwnd, true);
+                let _ = cx.update(|window, _| window.activate_window());
+            })
+            .detach();
+        }
         self.sync_composer_placeholder(window, cx);
         cx.notify();
     }
@@ -470,9 +482,7 @@ impl ChatView {
         self.remember_size(window);
         self.compact = true;
         Self::resize_to(window, crate::settings::compact_size(), COMPACT_SIZE);
-        if let Some(hwnd) = window_hwnd(window) {
-            crate::tray::set_topmost(hwnd, true);
-        }
+        Self::after_update(window, cx, |hwnd| crate::tray::set_topmost(hwnd, true));
         self.sync_composer_placeholder(window, cx);
         cx.notify();
     }
@@ -485,9 +495,7 @@ impl ChatView {
         self.remember_size(window);
         self.compact = false;
         Self::resize_to(window, crate::settings::full_size(), FULL_SIZE);
-        if let Some(hwnd) = window_hwnd(window) {
-            crate::tray::set_topmost(hwnd, false);
-        }
+        Self::after_update(window, cx, |hwnd| crate::tray::set_topmost(hwnd, false));
         self.sync_composer_placeholder(window, cx);
         cx.notify();
     }
@@ -1376,7 +1384,11 @@ impl ChatView {
                     .ghost()
                     .xsmall()
                     .label("Hide")
-                    .tooltip("Hide to the tray (Alt+Space brings it back)")
+                    .tooltip(if crate::settings::global_shortcut() {
+                        "Hide to the tray (Alt+Space brings it back)"
+                    } else {
+                        "Hide to the tray (click the tray icon to bring it back)"
+                    })
                     .on_click(cx.listener(|this, _, window, cx| this.hide_to_tray(window, cx))),
             )
             .child(
@@ -1477,7 +1489,11 @@ impl ChatView {
                             .ghost()
                             .xsmall()
                             .label("Float")
-                            .tooltip("Switch to the small floating window (Alt+Space)")
+                            .tooltip(if crate::settings::global_shortcut() {
+                                "Switch to the small floating window (Alt+Space)"
+                            } else {
+                                "Switch to the small floating window"
+                            })
                             .on_click(cx.listener(|this, _, window, cx| this.collapse_to_floating(window, cx))),
                     )
                     .child(self.render_settings_menu(cx)),
@@ -1790,7 +1806,8 @@ impl Render for ChatView {
                     .child(
                         Button::new("attach")
                             .ghost()
-                            .xsmall()
+                            // Smaller only in the floating window, to match its tight row.
+                            .when(self.compact, |button| button.xsmall())
                             .label("Attach")
                             .tooltip("Attach files (or drop them on the window)")
                             .disabled(self.streaming)

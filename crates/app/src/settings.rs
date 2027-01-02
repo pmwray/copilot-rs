@@ -112,6 +112,16 @@ pub fn save_line_numbers(on: bool) {
     set("line_numbers", json!(on));
 }
 
+/// Alt+Space opens the floating window from anywhere. Off by default: while it
+/// is on, Alt+Space no longer opens the window menu in other apps.
+pub fn global_shortcut() -> bool {
+    get("global_shortcut").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+pub fn save_global_shortcut(on: bool) {
+    set("global_shortcut", json!(on));
+}
+
 /// A remembered window size in pixels, if it looks sane.
 fn window_size(key: &str) -> Option<(f32, f32)> {
     let size = get(key)?;

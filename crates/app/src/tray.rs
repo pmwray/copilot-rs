@@ -2,8 +2,9 @@
 //!
 //! A hidden window on a thread of its own owns both: the icon next to the
 //! clock, whose clicks and menu entries come back as [`TrayCommand`]s on a
-//! channel, and the Alt+Space hotkey that summons the chat. On other systems
-//! nothing starts and the channel stays silent.
+//! channel, and the Alt+Space hotkey that summons the chat, when it is turned
+//! on in Settings (off by default, as Alt+Space is Windows' window-menu key).
+//! On other systems nothing starts and the channel stays silent.
 
 use flume::Receiver;
 
@@ -18,9 +19,29 @@ pub enum TrayCommand {
     Quit,
 }
 
-/// Start the tray icon and the shortcut. Returns the channel they send on.
-pub fn spawn() -> Receiver<TrayCommand> {
-    platform::spawn()
+/// Start the tray icon, and the Alt+Space shortcut if `shortcut` is on.
+/// Returns the channel they send on.
+pub fn spawn(shortcut: bool) -> Receiver<TrayCommand> {
+    platform::spawn(shortcut)
+}
+
+/// Whether Alt+Space is ours right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortcutState {
+    Off,
+    On,
+    /// Another program holds Alt+Space (PowerToys Run, for example).
+    Taken,
+}
+
+/// Turn the Alt+Space shortcut on or off while the app runs. Off gives Alt+Space
+/// back to Windows (the window menu in every app).
+pub fn set_shortcut(on: bool) {
+    platform::set_shortcut(on);
+}
+
+pub fn shortcut_state() -> ShortcutState {
+    platform::shortcut_state()
 }
 
 /// End the tray thread and remove the icon, before the app exits.
@@ -41,7 +62,7 @@ pub fn set_topmost(hwnd: isize, on: bool) {
 #[cfg(windows)]
 mod platform {
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -60,9 +81,12 @@ mod platform {
         WM_APP, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP,
     };
 
-    use super::TrayCommand;
+    use super::{ShortcutState, TrayCommand};
 
     const TRAY_MESSAGE: u32 = WM_APP + 1;
+    /// wparam 1 registers Alt+Space, 0 releases it (on the tray thread, which
+    /// owns the hotkey).
+    const SHORTCUT_MESSAGE: u32 = WM_APP + 2;
     const TRAY_ID: u32 = 1;
     const HOTKEY_ID: i32 = 1;
     const MENU_SHOW: u32 = 1;
@@ -70,8 +94,49 @@ mod platform {
 
     static COMMANDS: OnceLock<flume::Sender<TrayCommand>> = OnceLock::new();
     static TRAY_WINDOW: AtomicIsize = AtomicIsize::new(0);
+    /// What the user asked for (read when the tray window starts).
+    static SHORTCUT_WANTED: AtomicBool = AtomicBool::new(false);
+    /// 0 off, 1 on, 2 taken by another program.
+    static SHORTCUT_STATE: AtomicU8 = AtomicU8::new(0);
 
-    pub fn spawn() -> flume::Receiver<TrayCommand> {
+    pub fn set_shortcut(on: bool) {
+        SHORTCUT_WANTED.store(on, Ordering::SeqCst);
+        let hwnd = TRAY_WINDOW.load(Ordering::SeqCst);
+        if hwnd != 0 {
+            // SAFETY: the handle was stored after the window was created.
+            unsafe {
+                PostMessageW(hwnd as HWND, SHORTCUT_MESSAGE, on as usize, 0);
+            }
+        }
+    }
+
+    pub fn shortcut_state() -> ShortcutState {
+        match SHORTCUT_STATE.load(Ordering::SeqCst) {
+            1 => ShortcutState::On,
+            2 => ShortcutState::Taken,
+            _ => ShortcutState::Off,
+        }
+    }
+
+    /// Register or release Alt+Space. Only on the tray thread.
+    unsafe fn apply_shortcut(hwnd: HWND, on: bool) {
+        // SAFETY: `hwnd` is the tray window, on its own thread.
+        unsafe {
+            UnregisterHotKey(hwnd, HOTKEY_ID);
+            let state = if !on {
+                0
+            } else if RegisterHotKey(hwnd, HOTKEY_ID, MOD_ALT | MOD_NOREPEAT, VK_SPACE as u32) != 0 {
+                1
+            } else {
+                log::warn!("couldn't register the Alt+Space shortcut (another program has it)");
+                2
+            };
+            SHORTCUT_STATE.store(state, Ordering::SeqCst);
+        }
+    }
+
+    pub fn spawn(shortcut: bool) -> flume::Receiver<TrayCommand> {
+        SHORTCUT_WANTED.store(shortcut, Ordering::SeqCst);
         let (tx, rx) = flume::unbounded();
         if COMMANDS.set(tx).is_err() {
             return rx;
@@ -129,9 +194,9 @@ mod platform {
             }
             TRAY_WINDOW.store(hwnd as isize, Ordering::SeqCst);
 
-            if RegisterHotKey(hwnd, HOTKEY_ID, MOD_ALT | MOD_NOREPEAT, VK_SPACE as u32) == 0 {
-                log::warn!("couldn't register the Alt+Space shortcut");
-            }
+            // Alt+Space only if it was turned on in Settings: otherwise it stays
+            // Windows' window-menu shortcut in every app.
+            apply_shortcut(hwnd, SHORTCUT_WANTED.load(Ordering::SeqCst));
 
             let mut data: NOTIFYICONDATAW = std::mem::zeroed();
             data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -175,6 +240,11 @@ mod platform {
                 }
                 0
             }
+            SHORTCUT_MESSAGE => {
+                // SAFETY: on the tray thread, for its own window.
+                unsafe { apply_shortcut(hwnd, wparam != 0) };
+                0
+            }
             TRAY_MESSAGE => {
                 // The low word of lparam is the mouse message.
                 match (lparam as u32) & 0xFFFF {
@@ -201,6 +271,7 @@ mod platform {
                     data.uID = TRAY_ID;
                     Shell_NotifyIconW(NIM_DELETE, &data);
                     UnregisterHotKey(hwnd, HOTKEY_ID);
+                    SHORTCUT_STATE.store(0, Ordering::SeqCst);
                     PostQuitMessage(0);
                 }
                 0
@@ -279,11 +350,17 @@ mod platform {
 
 #[cfg(not(windows))]
 mod platform {
-    use super::TrayCommand;
+    use super::{ShortcutState, TrayCommand};
 
-    pub fn spawn() -> flume::Receiver<TrayCommand> {
+    pub fn spawn(_shortcut: bool) -> flume::Receiver<TrayCommand> {
         let (_tx, rx) = flume::bounded(1);
         rx
+    }
+
+    pub fn set_shortcut(_on: bool) {}
+
+    pub fn shortcut_state() -> ShortcutState {
+        ShortcutState::Off
     }
 
     pub fn shutdown() {}
